@@ -19,8 +19,30 @@ DEFAULT_CRITICAL_THRESHOLDS = {
 }
 
 SAFETY_DISCLAIMER_SUFFIX = " This is not a diagnosis. Seek prompt medical attention according to your healthcare provider's advice."
+def unit_matches(metric, accepted_units):
+    """Return True only when the reported metric unit is explicitly supported."""
+    unit = str(metric.get("unit") or "").strip().lower()
+
+    unit = unit.replace("\u03bc", "u").replace("\u00b5", "u")
+    unit = unit.replace("\u00d7", "x")
+    unit = unit.replace("\u00ce\u00bc", "u")
+    unit = unit.replace("\u00c2\u00b5", "u")
+    unit = unit.replace("\u00c3\u0097", "x")
+    unit = unit.replace(" ", "")
+
+    accepted = set()
+    for u in accepted_units:
+        normalized = str(u).strip().lower()
+        normalized = normalized.replace("\u03bc", "u").replace("\u00b5", "u")
+        normalized = normalized.replace("\u00d7", "x")
+        normalized = normalized.replace(" ", "")
+        accepted.add(normalized)
+
+    return unit in accepted
+
 
 def check_emergency_thresholds(metrics: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], List[str]]:
+
     """
     Scans evaluated metric dictionaries for critical panic thresholds.
     Annotates metrics with `is_critical` and `critical_reason`.
@@ -35,7 +57,7 @@ def check_emergency_thresholds(metrics: List[Dict[str, Any]]) -> Tuple[List[Dict
         requires_review = m.get("requires_review", False)
 
         # Priority 3: Missing, invalid, or unreviewed values NEVER trigger panic thresholds!
-        if val is None or requires_review or status.startswith("Unreviewed") or status in ["Unparseable / Missing", "Unreviewed (Incompatible Unit)"]:
+        if val is None or requires_review or status in ["Unparseable / Missing", "Unreviewed (Incompatible Unit)"]:
             m["is_critical"] = False
             m["critical_reason"] = None
             continue
@@ -44,21 +66,21 @@ def check_emergency_thresholds(metrics: List[Dict[str, Any]]) -> Tuple[List[Dict
         crit_msg = None
 
         # Check platelets
-        if any(k in name_lower for k in ["platelet", "plt"]):
+        if any(k in name_lower for k in ["platelet", "plt"]) and unit_matches(m, ["10^3/uL", "x10^3/uL", "K/uL"]):
             rule = DEFAULT_CRITICAL_THRESHOLDS["platelets"]
             if val < rule["min"]:
                 is_crit = True
                 crit_msg = rule["reason"] + SAFETY_DISCLAIMER_SUFFIX
 
         # Check hemoglobin
-        elif any(k in name_lower for k in ["hemoglobin", "hb", "hgb"]):
+        elif name_lower.strip() in {"hemoglobin", "haemoglobin", "hb", "hgb", "hemoglobin (hb)", "haemoglobin (hb)"} and unit_matches(m, ["g/dL"]):
             rule = DEFAULT_CRITICAL_THRESHOLDS["hemoglobin"]
             if val < rule["min"]:
                 is_crit = True
                 crit_msg = rule["reason"] + SAFETY_DISCLAIMER_SUFFIX
 
         # Check fasting glucose
-        elif any(k in name_lower for k in ["fasting", "fbs", "glucose"]):
+        elif any(k in name_lower for k in ["fasting", "fbs", "glucose"]) and unit_matches(m, ["mg/dL"]):
             rule = DEFAULT_CRITICAL_THRESHOLDS["fasting"]
             if val > rule["max"]:
                 is_crit = True
@@ -68,7 +90,7 @@ def check_emergency_thresholds(metrics: List[Dict[str, Any]]) -> Tuple[List[Dict
                 crit_msg = rule["min_reason"] + SAFETY_DISCLAIMER_SUFFIX
 
         # Check potassium
-        elif any(k in name_lower for k in ["potassium", "k+"]):
+        elif any(k in name_lower for k in ["potassium", "k+"]) and unit_matches(m, ["mEq/L", "mmol/L"]):
             rule = DEFAULT_CRITICAL_THRESHOLDS["potassium"]
             if val < rule["min"]:
                 is_crit = True
@@ -78,26 +100,26 @@ def check_emergency_thresholds(metrics: List[Dict[str, Any]]) -> Tuple[List[Dict
                 crit_msg = rule["max_reason"] + SAFETY_DISCLAIMER_SUFFIX
 
         # Check creatinine
-        elif "creatinine" in name_lower or "cre" in name_lower:
+        elif "creatinine" in name_lower and unit_matches(m, ["mg/dL"]):
             rule = DEFAULT_CRITICAL_THRESHOLDS["creatinine"]
             if val > rule["max"]:
                 is_crit = True
                 crit_msg = rule["reason"] + SAFETY_DISCLAIMER_SUFFIX
 
         # Check ALT / AST
-        elif "alt" in name_lower or "sgpt" in name_lower:
+        elif ("alt" in name_lower or "sgpt" in name_lower) and unit_matches(m, ["U/L", "IU/L"]):
             rule = DEFAULT_CRITICAL_THRESHOLDS["alt"]
             if val > rule["max"]:
                 is_crit = True
                 crit_msg = rule["reason"] + SAFETY_DISCLAIMER_SUFFIX
-        elif "ast" in name_lower or "sgot" in name_lower:
+        elif ("ast" in name_lower or "sgot" in name_lower) and unit_matches(m, ["U/L", "IU/L"]):
             rule = DEFAULT_CRITICAL_THRESHOLDS["ast"]
             if val > rule["max"]:
                 is_crit = True
                 crit_msg = rule["reason"] + SAFETY_DISCLAIMER_SUFFIX
 
         # Check TSH
-        elif "tsh" in name_lower:
+        elif "tsh" in name_lower and unit_matches(m, ["uIU/mL", "mIU/L"]):
             rule = DEFAULT_CRITICAL_THRESHOLDS["tsh"]
             if val > rule["max"]:
                 is_crit = True

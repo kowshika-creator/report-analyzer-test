@@ -4,7 +4,7 @@ from typing import List, Dict, Any
 MULTILINGUAL_SUMMARY_HEADERS = {
     "English": {
         "header": "AXON Patient Health Summary (Local Engine)",
-        "all_normal": "Good news! All evaluated biomarkers fall within normal standard reference bounds.",
+        "all_normal": "All evaluated biomarkers are within their stated reference intervals. This does not rule out every medical condition.",
         "abnormal_intro": "Here is a clear breakdown of your lab report results in simple terms:",
         "normal_text": "is within your normal expected range",
         "low_text": "is lower than the expected normal range",
@@ -70,19 +70,51 @@ MULTILINGUAL_SUMMARY_HEADERS = {
 # Biomarker plain English explanations database
 BIOMARKER_EXPLANATIONS = {
     "Hemoglobin": "Hemoglobin is the iron-rich protein in red blood cells that carries oxygen from your lungs to your body.",
-    "WBC": "White blood cells are your body's primary defense system fighting off bacterial and viral infections.",
+    "WBC": "White blood cells help the immune system respond to infections and other threats.",
     "Platelets": "Platelets are specialized blood cell fragments that help your blood clot to prevent bleeding.",
     "Fasting": "Fasting glucose measures the sugar level in your blood after an overnight fast.",
     "HbA1c": "HbA1c measures your average blood sugar levels over the past 2 to 3 months.",
     "Total Cholesterol": "Total cholesterol represents the overall amount of lipids circulating in your bloodstream.",
-    "HDL": "HDL is known as 'good cholesterol' because it helps clear excess fat from your blood vessels.",
+    "HDL": "HDL is commonly called 'good cholesterol'. It helps transport cholesterol back to the liver.",
     "LDL": "LDL is often called 'bad cholesterol' because high levels can form plaque in blood vessels.",
     "Triglycerides": "Triglycerides are a type of fat stored in your body for energy between meals.",
-    "ALT": "ALT is an enzyme found mainly in liver cells. Higher levels can indicate liver cell stress.",
-    "AST": "AST is an enzyme found in the liver and heart. It helps assess tissue inflammation.",
-    "Creatinine": "Creatinine is a waste product from muscle metabolism filtered out by healthy kidneys.",
-    "TSH": "TSH is a brain messenger hormone that controls your thyroid gland's metabolic output.",
-    "C-Reactive Protein": "CRP is a blood protein that increases when there is active inflammation or infection in your body."
+    "ALT": "ALT is an enzyme found mainly in the liver. Its blood level is one measurement used when assessing liver health.",
+    "AST": "AST is an enzyme found in the liver, heart, and other tissues. Its level can be interpreted alongside other tests.",
+    "Creatinine": "Creatinine is a waste product from normal muscle activity. Its blood level is one measure used to assess kidney function.",
+    "TSH": "TSH is a hormone produced by the pituitary gland that helps regulate thyroid activity.",
+    "C-Reactive Protein": "CRP is a blood protein that increases when there is active inflammation or infection in your body.",
+    "RBC": "Red blood cells carry oxygen from your lungs to the rest of your body.",
+    "Hematocrit": "Hematocrit measures the percentage of your blood volume made up of red blood cells.",
+    "MCV": "MCV measures the average size of your red blood cells.",
+    "MCH": "MCH measures the average amount of hemoglobin in each red blood cell.",
+    "MCHC": "MCHC measures the average concentration of hemoglobin inside your red blood cells.",
+    "Neutrophils": "Neutrophils are white blood cells that help your body fight infections.",
+    "VLDL": "VLDL is a type of cholesterol particle that carries triglycerides through your bloodstream.",
+    "Bilirubin": "Bilirubin is a yellow substance produced when old red blood cells are broken down.",
+    "ALP": "Alkaline phosphatase is an enzyme found mainly in the liver and bones.",
+    "Albumin": "Albumin is a protein made by the liver that helps maintain fluid balance in your bloodstream.",
+    "Urea": "Urea is a waste product formed when your body breaks down protein and removed by the kidneys.",
+    "BUN": "Blood urea nitrogen measures the amount of nitrogen in your blood that comes from urea.",
+    "PLT": "Platelets are specialized blood cell fragments that help your blood clot to prevent bleeding.",
+    "HCT": "Hematocrit (HCT) measures the percentage of your blood volume made up of red blood cells.",
+    "NEU%": "Neutrophils are the most common type of white blood cell and respond rapidly to bacterial infection or inflammation.",
+    "Lymphocytes": "Lymphocytes are white blood cells essential for adaptive and viral immune defense.",
+    "LYM%": "Lymphocytes (LYM%) represent the percentage of immune lymphocytes among your white blood cells.",
+    "Monocytes": "Monocytes are white blood cells that clear cellular debris and support tissue repair.",
+    "MON%": "Monocytes (MON%) represent the percentage of monocyte immune cells in your blood.",
+    "Eosinophils": "Eosinophils are white blood cells commonly activated in allergies, asthma, and parasitic defense.",
+    "EOS%": "Eosinophils (EOS%) represent the percentage of eosinophil white blood cells.",
+    "Basophils": "Basophils are a small subset of white blood cells involved in allergic and inflammatory signaling.",
+    "BAS%": "Basophils (BAS%) represent the percentage of basophil white blood cells.",
+    "RDW-CV": "RDW-CV measures variation in the size of your red blood cells.",
+    "RDW-SD": "RDW-SD measures the width of your red blood cell size distribution in femtoliters.",
+    "LYMA": "Absolute lymphocyte count (LYMA) measures the total number of circulating lymphocytes.",
+    "GRAN": "Granulocytes (GRAN) include neutrophils, eosinophils, and basophils that combat infection and inflammation.",
+    "ESR": "Erythrocyte sedimentation rate (ESR) is a general marker that increases when inflammation is present.",
+    "Sodium": "Sodium is a vital electrolyte that helps regulate fluid balance, blood pressure, and nerve signaling.",
+    "Potassium": "Potassium is a critical electrolyte required for normal heart rhythm and muscle function.",
+    "EGFR": "Estimated glomerular filtration rate (eGFR) estimates how efficiently your kidneys filter blood.",
+    "Base Excess": "Base excess reflects acid-base balance in your blood."
 }
 
 def generate_patient_summary_local(metrics: List[Dict[str, Any]], language: str = "English") -> str:
@@ -116,9 +148,12 @@ def generate_patient_summary_local(metrics: List[Dict[str, Any]], language: str 
             status = m["status"]
             status_text = lang_dict["low_text"] if status == "Low" else lang_dict["high_text"]
             
-            expl = BIOMARKER_EXPLANATIONS.get(name, f"{name} is a key biological metric evaluated in your blood sample.")
+            expl = BIOMARKER_EXPLANATIONS.get(
+                name,
+                f"{name} is a laboratory measurement used to help assess your health. Its meaning depends on your overall clinical context."
+            )
             
-            line = f"- **{name}** ({val} {unit}): {status_text}. {expl}"
+            line = f"- **{name}** ({val} {unit}) {status_text}. {expl}"
             summary_lines.append(line)
 
     if unreviewed_metrics:

@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   StyleSheet,
   Text,
@@ -15,11 +15,23 @@ import {
 } from 'react-native';
 import * as ImagePicker from 'expo-image-picker';
 import * as DocumentPicker from 'expo-document-picker';
+import * as FileSystem from 'expo-file-system';
 
 // Update API_HOST to match your local IP or backend URL
-const API_HOST = Platform.OS === 'android' ? 'http://10.0.2.2:8000' : 'http://localhost:8000';
+const API_HOST = ' https://during-automobiles-spouse-changelog.trycloudflare.com';
+const REMEMBERED_FILE = FileSystem.documentDirectory ? `${FileSystem.documentDirectory}axon_remembered_accounts.json` : null;
 
 export default function App() {
+  // Authentication state (token kept strictly in memory; startup/reopen always requires login)
+  const [token, setToken] = useState(null);
+  const [userEmail, setUserEmail] = useState(null);
+  const [authMode, setAuthMode] = useState('login'); // 'login' | 'register'
+  const [authEmail, setAuthEmail] = useState('');
+  const [authPassword, setAuthPassword] = useState('');
+  const [authLoading, setAuthLoading] = useState(false);
+  const [authError, setAuthError] = useState(null);
+  const [rememberedAccounts, setRememberedAccounts] = useState([]);
+
   const [activeTab, setActiveTab] = useState('dashboard'); // 'dashboard' | 'chat'
   const [uploading, setUploading] = useState(false);
   const [reportData, setReportData] = useState(null);
@@ -32,6 +44,92 @@ export default function App() {
   const [currentQuery, setCurrentQuery] = useState('');
   const [chatLoading, setChatLoading] = useState(false);
   const [chatDisclaimer, setChatDisclaimer] = useState('');
+
+  useEffect(() => {
+    (async () => {
+      try {
+        if (Platform.OS === 'web' && typeof window !== 'undefined' && window.localStorage) {
+          window.localStorage.removeItem('axon_auth_token');
+          const raw = window.localStorage.getItem('axon_remembered_accounts');
+          if (raw) {
+            const parsed = JSON.parse(raw);
+            if (Array.isArray(parsed)) setRememberedAccounts(parsed.filter(a => a && a.email));
+          }
+        } else if (REMEMBERED_FILE) {
+          const info = await FileSystem.getInfoAsync(REMEMBERED_FILE);
+          if (info.exists) {
+            const raw = await FileSystem.readAsStringAsync(REMEMBERED_FILE);
+            const parsed = JSON.parse(raw);
+            if (Array.isArray(parsed)) setRememberedAccounts(parsed.filter(a => a && a.email));
+          }
+        }
+      } catch (_err) {
+        // Ignore storage read error cleanly
+      }
+    })();
+  }, []);
+
+  const persistRememberedEmail = async (emailClean) => {
+    const updated = [{ email: emailClean, lastUsed: new Date().toISOString() }, ...rememberedAccounts.filter(a => a.email !== emailClean)].slice(0, 8);
+    setRememberedAccounts(updated);
+    try {
+      const payload = JSON.stringify(updated);
+      if (Platform.OS === 'web' && typeof window !== 'undefined' && window.localStorage) {
+        window.localStorage.setItem('axon_remembered_accounts', payload);
+      } else if (REMEMBERED_FILE) {
+        await FileSystem.writeAsStringAsync(REMEMBERED_FILE, payload);
+      }
+    } catch (_err) {
+      // Ignore storage write error
+    }
+  };
+
+  const handleLogout = (notice = null) => {
+    setToken(null);
+    setUserEmail(null);
+    setReportData(null);
+    setChatMessages([]);
+    setCurrentQuery('');
+    setChatDisclaimer('');
+    setErrorMessage(null);
+    setAuthEmail('');
+    setAuthPassword('');
+    setAuthError(notice);
+    setActiveTab('dashboard');
+  };
+
+  const handleAuthSubmit = async () => {
+    const cleanEmail = authEmail.trim().toLowerCase();
+    if (!cleanEmail || !authPassword) {
+      setAuthError('Email and password are required.');
+      return;
+    }
+    setAuthLoading(true);
+    setAuthError(null);
+    const endpoint = authMode === 'login' ? `${API_HOST}/api/auth/login` : `${API_HOST}/api/auth/register`;
+    try {
+      const response = await fetch(endpoint, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: cleanEmail, password: authPassword })
+      });
+      const data = await response.json();
+      if (!response.ok || !data.access_token) {
+        throw new Error(data.detail || 'Authentication failed.');
+      }
+      setReportData(null);
+      setChatMessages([]);
+      setErrorMessage(null);
+      setToken(data.access_token);
+      setUserEmail(cleanEmail);
+      setAuthPassword('');
+      await persistRememberedEmail(cleanEmail);
+    } catch (err) {
+      setAuthError(err.message || 'Unable to authenticate with AXON server.');
+    } finally {
+      setAuthLoading(false);
+    }
+  };
 
   // Pick Document / Image File
   const handlePickDocument = async () => {
@@ -86,11 +184,16 @@ export default function App() {
       const response = await fetch(`${API_HOST}/api/analyze-report`, {
         method: 'POST',
         headers: {
-          'Content-Type': 'multipart/form-data'
+          'Content-Type': 'multipart/form-data',
+          Authorization: `Bearer ${token}`
         },
         body: formData
       });
 
+      if (response.status === 401) {
+        handleLogout('Session expired or invalid. Please sign in again.');
+        return;
+      }
       const data = await response.json();
       if (!response.ok) {
         throw new Error(data.detail || 'Failed to process report document.');
@@ -112,7 +215,10 @@ export default function App() {
     try {
       const response = await fetch(`${API_HOST}/api/v1/reports/export-pdf`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`
+        },
         body: JSON.stringify({
           filename: 'Scanned_Report.pdf',
           status: 'success',
@@ -150,7 +256,8 @@ export default function App() {
       const response = await fetch(`${API_HOST}/api/chat`, {
         method: 'POST',
         headers: {
-          'Content-Type': 'application/json'
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`
         },
         body: JSON.stringify({
           current_message: userMessage,
@@ -164,6 +271,10 @@ export default function App() {
         })
       });
 
+      if (response.status === 401) {
+        handleLogout('Session expired or invalid. Please sign in again.');
+        return;
+      }
       const data = await response.json();
       if (response.ok) {
         setChatMessages(prev => [...prev, { role: 'model', content: data.response }]);
@@ -186,6 +297,74 @@ export default function App() {
     return Math.min(Math.max(15 + ((val - min) / (max - min)) * 70, 10), 90);
   };
 
+  if (!token) {
+    return (
+      <SafeAreaView style={styles.container}>
+        <StatusBar barStyle="light-content" backgroundColor="#090d16" />
+        <ScrollView contentContainerStyle={[styles.scrollContent, { flexGrow: 1, justifyContent: 'center' }]}>
+          <View style={styles.card}>
+            <View style={styles.uploadHeaderRow}>
+              <View style={styles.logoBadge}>
+                <Text style={styles.logoText}>A</Text>
+              </View>
+              <View style={{ flex: 1 }}>
+                <Text style={styles.headerTitle}>AXON Mobile</Text>
+                <Text style={styles.headerSubtitle}>{authMode === 'login' ? 'Sign In Required' : 'Create Patient Account'}</Text>
+              </View>
+            </View>
+
+            <Text style={styles.label}>EMAIL ADDRESS</Text>
+            <TextInput
+              style={styles.authInput}
+              placeholder="clinician@example.com"
+              placeholderTextColor="#64748b"
+              autoCapitalize="none"
+              keyboardType="email-address"
+              value={authEmail}
+              onChangeText={setAuthEmail}
+            />
+
+            <Text style={[styles.label, { marginTop: 10 }]}>PASSWORD</Text>
+            <TextInput
+              style={styles.authInput}
+              placeholder="••••••••"
+              placeholderTextColor="#64748b"
+              secureTextEntry
+              value={authPassword}
+              onChangeText={setAuthPassword}
+            />
+
+            {authError ? <Text style={[styles.errorText, { marginTop: 10 }]}>❌ {authError}</Text> : null}
+
+            <TouchableOpacity
+              style={[styles.btnPrimary, { marginTop: 16 }]}
+              onPress={handleAuthSubmit}
+              disabled={authLoading}
+              activeOpacity={0.8}
+            >
+              <Text style={styles.btnPrimaryText}>
+                {authLoading ? 'Authenticating...' : authMode === 'login' ? 'Sign In' : 'Create Account'}
+              </Text>
+            </TouchableOpacity>
+
+            <TouchableOpacity
+              style={{ marginTop: 14, alignItems: 'center' }}
+              onPress={() => {
+                setAuthMode(authMode === 'login' ? 'register' : 'login');
+                setAuthPassword('');
+                setAuthError(null);
+              }}
+            >
+              <Text style={{ color: '#94a3b8', fontSize: 13 }}>
+                {authMode === 'login' ? 'Need an account? Sign Up' : 'Already have an account? Sign In'}
+              </Text>
+            </TouchableOpacity>
+          </View>
+        </ScrollView>
+      </SafeAreaView>
+    );
+  }
+
   return (
     <SafeAreaView style={styles.container}>
       <StatusBar barStyle="light-content" backgroundColor="#090d16" />
@@ -198,14 +377,13 @@ export default function App() {
           </View>
           <View>
             <Text style={styles.headerTitle}>AXON Mobile</Text>
-            <Text style={styles.headerSubtitle}>AI Clinical Intelligence Console</Text>
+            <Text style={styles.headerSubtitle}>{userEmail || 'AI Clinical Intelligence Console'}</Text>
           </View>
         </View>
 
-        <View style={styles.headerRightBadge}>
-          <View style={styles.onlineDot} />
-          <Text style={styles.onlineText}>AI Ready</Text>
-        </View>
+        <TouchableOpacity style={styles.signOutBtn} onPress={() => handleLogout()} activeOpacity={0.8}>
+          <Text style={styles.signOutText}>Sign Out</Text>
+        </TouchableOpacity>
       </View>
 
       {/* Main Body */}
@@ -1174,5 +1352,46 @@ const styles = StyleSheet.create({
   },
   dockItemTextActive: {
     color: '#ffffff'
+  },
+  authInput: {
+    backgroundColor: '#090d16',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.14)',
+    borderRadius: 12,
+    paddingHorizontal: 14,
+    paddingVertical: 11,
+    color: '#f8fafc',
+    fontSize: 14,
+    marginTop: 4
+  },
+  rememberedPill: {
+    backgroundColor: 'rgba(255, 255, 255, 0.06)',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.14)',
+    borderRadius: 20,
+    paddingHorizontal: 12,
+    paddingVertical: 6
+  },
+  rememberedPillActive: {
+    borderColor: '#06b6d4',
+    backgroundColor: 'rgba(6, 182, 212, 0.14)'
+  },
+  rememberedPillText: {
+    color: '#cbd5e1',
+    fontSize: 12,
+    fontWeight: '600'
+  },
+  signOutBtn: {
+    backgroundColor: 'rgba(239, 68, 68, 0.14)',
+    borderWidth: 1,
+    borderColor: 'rgba(239, 68, 68, 0.35)',
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    borderRadius: 16
+  },
+  signOutText: {
+    color: '#f87171',
+    fontSize: 12,
+    fontWeight: '700'
   }
 });

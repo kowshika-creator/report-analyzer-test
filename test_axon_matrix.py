@@ -43,12 +43,18 @@ class AXONEnterpriseTestSuite(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        """Seed database and initialize clinical reference tables."""
+        """Seed database and initialize clinical reference tables (isolated from external API calls)."""
+        cls._saved_gemini_key = os.environ.pop("GEMINI_API_KEY", None)
+        cls._saved_google_key = os.environ.pop("GOOGLE_API_KEY", None)
         init_and_seed_db()
         cls.db = SessionLocal()
 
     @classmethod
     def tearDownClass(cls):
+        if cls._saved_gemini_key:
+            os.environ["GEMINI_API_KEY"] = cls._saved_gemini_key
+        if cls._saved_google_key:
+            os.environ["GOOGLE_API_KEY"] = cls._saved_google_key
         cls.db.close()
 
     # =========================================================================

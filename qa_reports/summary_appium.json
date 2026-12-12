@@ -1,0 +1,13 @@
+[
+  {
+    "suite": "AXON Appium Mobile Testing (300 Cases)",
+    "output_path": "D:\\Medical report analyzer\\qa_reports\\AXON_Appium_Test_Report.xlsx",
+    "total": 300,
+    "executed": 20,
+    "passed": 20,
+    "failed": 0,
+    "blocked": 280,
+    "pending": 0,
+    "pass_rate_executed": 100.0
+  }
+]

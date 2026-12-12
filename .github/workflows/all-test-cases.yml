@@ -1,0 +1,312 @@
+name: All test cases
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  # =========================================================================
+  # 1. CORE UNIT, ML, REGRESSION & FRONTEND TESTS
+  # =========================================================================
+  core-unit-and-regression:
+    name: Core Unit, ML, Regression & UI Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: 'npm'
+          cache-dependency-path: 'frontend/package-lock.json'
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+          cache-dependency-path: 'backend/requirements.txt'
+
+      - name: Install Backend & Test Dependencies
+        run: |
+          sudo apt-get update && sudo apt-get install -y tesseract-ocr || true
+          python -m pip install --upgrade pip
+          pip install -r backend/requirements.txt
+          pip install openpyxl requests pydicom pylibjpeg reportlab Pillow
+
+      - name: Run All Core Python & Frontend Test Suites
+        run: |
+          cp backend/medical_analyzer.db /tmp/axon_core_backup.db || true
+          EXIT_CODE=0
+          python qa_suites/generate_all_tests_report.py --run-core --output-dir all_test_cases_reports/core --fail-on-defect || EXIT_CODE=$?
+          if [ -f /tmp/axon_core_backup.db ]; then mv /tmp/axon_core_backup.db backend/medical_analyzer.db; fi
+          exit $EXIT_CODE
+
+      - name: Upload Core Test Cases Report (Preserved on Failure)
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: core-test-cases-report
+          path: |
+            all_test_cases_reports/core/core_unit_regression_summary.json
+            all_test_cases_reports/core/core_unit_regression_output.log
+          retention-days: 30
+          if-no-files-found: error
+
+  # =========================================================================
+  # 2. VULNERABILITY TEST CASES (300 CASES)
+  # =========================================================================
+  vulnerability-test-cases:
+    name: Vulnerability Test Cases (300 Cases)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+          cache-dependency-path: 'backend/requirements.txt'
+
+      - name: Install Backend & Security QA Dependencies
+        run: |
+          sudo apt-get update && sudo apt-get install -y tesseract-ocr || true
+          python -m pip install --upgrade pip
+          pip install -r backend/requirements.txt
+          pip install openpyxl selenium requests pydicom pylibjpeg reportlab Pillow
+
+      - name: Run 300 Vulnerability Test Cases
+        run: |
+          python qa_suites/run_all.py --suite vulnerability --output-dir all_test_cases_reports/vulnerability --fail-on-defect
+
+      - name: Upload Vulnerability Test Cases Report (Preserved on Failure)
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: vulnerability-test-cases-report
+          path: |
+            all_test_cases_reports/vulnerability/AXON_Vulnerability_Test_Report.xlsx
+            all_test_cases_reports/vulnerability/summary_vulnerability.json
+          retention-days: 30
+          if-no-files-found: error
+
+  # =========================================================================
+  # 3. LOAD TEST CASES (300 CASES)
+  # =========================================================================
+  load-test-cases:
+    name: Load Test Cases (300 Cases)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+          cache-dependency-path: 'backend/requirements.txt'
+
+      - name: Install Backend & Load QA Dependencies
+        run: |
+          sudo apt-get update && sudo apt-get install -y tesseract-ocr || true
+          python -m pip install --upgrade pip
+          pip install -r backend/requirements.txt
+          pip install openpyxl selenium requests pydicom pylibjpeg reportlab Pillow
+
+      - name: Run 300 Load Test Cases
+        run: |
+          python qa_suites/run_all.py --suite load --output-dir all_test_cases_reports/load --fail-on-defect
+
+      - name: Upload Load Test Cases Report (Preserved on Failure)
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: load-test-cases-report
+          path: |
+            all_test_cases_reports/load/AXON_Load_Test_Report.xlsx
+            all_test_cases_reports/load/summary_load.json
+          retention-days: 30
+          if-no-files-found: error
+
+  # =========================================================================
+  # 4. APPIUM MOBILE TEST CASES (300 CASES)
+  # =========================================================================
+  appium-test-cases:
+    name: Appium Mobile Test Cases (300 Cases)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+          cache-dependency-path: 'backend/requirements.txt'
+
+      - name: Install Backend, Mobile & Appium Dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r backend/requirements.txt
+          pip install openpyxl requests Pillow Appium-Python-Client reportlab
+          cd mobile_app && npm install --legacy-peer-deps
+
+      - name: Run 300 Appium Mobile Test Cases
+        run: |
+          python qa_suites/run_all.py --suite appium --output-dir all_test_cases_reports/appium --fail-on-defect
+
+      - name: Upload Appium Test Cases Report (Preserved on Failure)
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: appium-test-cases-report
+          path: |
+            all_test_cases_reports/appium/AXON_Appium_Test_Report.xlsx
+            all_test_cases_reports/appium/summary_appium.json
+          retention-days: 30
+          if-no-files-found: error
+
+  # =========================================================================
+  # 5. SELENIUM WEB TEST CASES (300 CASES)
+  # =========================================================================
+  selenium-test-cases:
+    name: Selenium Web Test Cases (300 Cases)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: 'npm'
+          cache-dependency-path: 'frontend/package-lock.json'
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+          cache-dependency-path: 'backend/requirements.txt'
+
+      - name: Setup Headless Google Chrome
+        uses: browser-actions/setup-chrome@v1
+        with:
+          chrome-version: stable
+
+      - name: Install Backend, Frontend & Selenium Dependencies
+        run: |
+          sudo apt-get update && sudo apt-get install -y tesseract-ocr || true
+          python -m pip install --upgrade pip
+          pip install -r backend/requirements.txt
+          pip install openpyxl selenium webdriver-manager requests pydicom pylibjpeg reportlab Pillow
+          cd frontend && npm ci
+          GITHUB_ACTIONS="" NEXT_PUBLIC_API_URL="http://127.0.0.1:8000" npm run build
+
+      - name: Start Isolated Backend & Frontend + Run 300 Selenium Web Test Cases
+        run: |
+          cp backend/medical_analyzer.db /tmp/axon_sel_backup.db || true
+          (cd backend && python -c "from database import Base, engine; import models; Base.metadata.create_all(bind=engine)" && python -m uvicorn main:app --host 127.0.0.1 --port 8000) &
+          BE_PID=$!
+          (cd frontend && npx next start -p 3000 -H 127.0.0.1) &
+          FE_PID=$!
+
+          for i in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:8000/api/system/ocr-status >/dev/null && curl -sf http://127.0.0.1:3000/ >/dev/null; then
+              break
+            fi
+            sleep 1
+          done
+
+          EXIT_CODE=0
+          python qa_suites/run_all.py --suite selenium --frontend-url http://127.0.0.1:3000 --backend-url http://127.0.0.1:8000 --output-dir all_test_cases_reports/selenium --fail-on-defect || EXIT_CODE=$?
+
+          kill $FE_PID $BE_PID || true
+          if [ -f /tmp/axon_sel_backup.db ]; then mv /tmp/axon_sel_backup.db backend/medical_analyzer.db; fi
+          exit $EXIT_CODE
+
+      - name: Upload Selenium Test Cases Report (Preserved on Failure)
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: selenium-test-cases-report
+          path: |
+            all_test_cases_reports/selenium/AXON_Selenium_Test_Report.xlsx
+            all_test_cases_reports/selenium/summary_selenium.json
+          retention-days: 30
+          if-no-files-found: error
+
+  # =========================================================================
+  # 6. CONSOLIDATED ALL TEST CASES REPORT ARTIFACT
+  # =========================================================================
+  all-test-cases-report:
+    name: Consolidated Test Cases Report & Artifact Upload
+    needs:
+      - core-unit-and-regression
+      - vulnerability-test-cases
+      - load-test-cases
+      - appium-test-cases
+      - selenium-test-cases
+    runs-on: ubuntu-latest
+    if: always()
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install Reporting Dependency
+        run: pip install openpyxl
+
+      - name: Download All Job Test Reports
+        uses: actions/download-artifact@v4
+        with:
+          path: downloaded_all_reports
+
+      - name: Build Consolidated Test Cases Report
+        run: |
+          python qa_suites/generate_all_tests_report.py --merge --input-dir downloaded_all_reports --output-dir consolidated_test_report
+          find downloaded_all_reports -type f \( -name "*.xlsx" -o -name "*.json" -o -name "*.log" \) -exec cp {} consolidated_test_report/ \;
+          cat consolidated_test_report/All_Test_Cases_Summary.md >> $GITHUB_STEP_SUMMARY
+
+      - name: Upload Consolidated All Test Cases Report Artifact
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: All-Test-Cases-Report
+          path: consolidated_test_report/
+          retention-days: 30
+          if-no-files-found: error

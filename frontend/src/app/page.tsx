@@ -38,6 +38,78 @@ interface Metric {
   requires_review?: boolean;
 }
 
+
+function formatMetricReferenceRange(metric: Metric): string {
+  const printedRange = metric.description?.match(
+    /\[Printed Ref Range:\s*([^\]]+)\]/i
+  );
+
+  const formatNumber = (value: number) =>
+    Number(value.toFixed(2)).toString();
+
+  const sourceUnit = (metric.source_unit || "").toLowerCase().replace(/\s/g, "");
+  const isPlatelet = /platelet|\bplt\b/i.test(metric.biomarker_name);
+  const min = metric.min_normal;
+  const max = metric.max_normal;
+  const hasValidNumericBounds =
+    min !== null &&
+    max !== null &&
+    Number.isFinite(min) &&
+    Number.isFinite(max) &&
+    max < 90000;
+
+  // If value and reference bounds were consistently normalized into metric.unit, show normalized bounds
+  if (
+    hasValidNumericBounds &&
+    metric.normalized_unit &&
+    metric.source_unit &&
+    metric.normalized_unit.toLowerCase().replace(/\s/g, "") !== sourceUnit
+  ) {
+    return `${formatNumber(min)} – ${formatNumber(max)} ${metric.unit}`;
+  }
+
+  // Convert printed platelet reference bounds when normalized from lakh/uL or lakhs/cu.mm to 10^3/uL
+  if (
+    printedRange &&
+    isPlatelet &&
+    sourceUnit.includes("lakh") &&
+    metric.unit === "10^3/uL"
+  ) {
+    const convertedRange = printedRange[1].replace(
+      /(\d+(?:\.\d+)?)/g,
+      (value) => formatNumber(Number(value) * 100)
+    );
+
+    return `${convertedRange} ${metric.unit}`;
+  }
+
+  if (printedRange) {
+    const rawPrinted = printedRange[1].trim();
+    const displayUnit = metric.source_unit || metric.unit;
+    if (displayUnit && rawPrinted.toLowerCase().endsWith(displayUnit.toLowerCase())) {
+      return rawPrinted;
+    }
+    return `${rawPrinted} ${displayUnit}`;
+  }
+
+  if (hasValidNumericBounds) {
+    return `${formatNumber(min)} – ${formatNumber(max)} ${metric.unit}`;
+  }
+
+  if (min !== null && Number.isFinite(min) && (max === null || max >= 90000)) {
+    return `≥ ${formatNumber(min)} ${metric.unit}`;
+  }
+
+  if (max !== null && Number.isFinite(max)) {
+    return `< ${formatNumber(max)} ${metric.unit}`;
+  }
+
+  return metric.requires_review
+    ? "Clinical Review Required"
+    : "Range unavailable";
+}
+
+
 interface ExplainableRule {
   rule_id: string;
   title: string;
@@ -52,7 +124,7 @@ interface ExplainableRule {
 
 interface FindingItem {
   finding_text: string;
-  category: "normal" | "incidental" | "abnormal" | "urgent";
+  category: "normal" | "incidental" | "abnormal" | "urgent" | "unreviewed";
   plain_english_explanation: string;
   clinical_significance: string;
 }
@@ -78,6 +150,26 @@ interface ScanReportAnalysisData {
   questions_for_doctor: string[];
   image_preview?: string | null;
   analysis_mode?: string;
+  input_classification?: string;
+  interpretation_status?: string;
+  is_diagnostic_interpretation_performed?: boolean;
+  analysis_scope?: string;
+  extracted_report_text?: string | null;
+  image_quality?: {
+    width_px: number;
+    height_px: number;
+    format: string;
+    color_mode: string;
+    mean_brightness_255: number;
+    contrast_stddev: number;
+    sharpness_score: number;
+    suitability: string;
+    issues?: string[];
+  } | null;
+  limitation_reason?: string | null;
+  recommended_next_action?: string | null;
+  preview_image_base64?: string | null;
+  dicom_metadata?: Record<string, any> | null;
 }
 
 interface HistoricalReport {
@@ -101,22 +193,158 @@ interface HistoricalReport {
 
 type TabType = "lab-reports" | "scan-reports" | "chat" | "history" | "trends" | "settings";
 
+function parseInlineMarkdown(text: string): React.ReactNode[] {
+  const parts: React.ReactNode[] = [];
+  const regex = /(\*\*.*?\*\*|\*[^*]+?\*)/g;
+  let lastIdx = 0;
+  let match: RegExpExecArray | null;
+  let key = 0;
+
+  while ((match = regex.exec(text)) !== null) {
+    if (match.index > lastIdx) {
+      parts.push(text.substring(lastIdx, match.index));
+    }
+    const token = match[0];
+    if (token.startsWith("**") && token.endsWith("**")) {
+      parts.push(<strong key={key++}>{token.slice(2, -2)}</strong>);
+    } else if (token.startsWith("*") && token.endsWith("*")) {
+      parts.push(<em key={key++}>{token.slice(1, -1)}</em>);
+    }
+    lastIdx = regex.lastIndex;
+  }
+  if (lastIdx < text.length) {
+    parts.push(text.substring(lastIdx));
+  }
+  return parts.length > 0 ? parts : [text];
+}
+
+function FormattedPatientSummary({ content }: { content: string }) {
+  if (!content) return null;
+
+  const rawLines = content.split("\n");
+  const blocks: React.ReactNode[] = [];
+  let currentList: string[] = [];
+
+  const flushList = (keyPrefix: number) => {
+    if (currentList.length > 0) {
+      blocks.push(
+        <ul key={`ul-${keyPrefix}`} className="summary-list">
+          {currentList.map((item, idx) => (
+            <li key={idx}>{parseInlineMarkdown(item)}</li>
+          ))}
+        </ul>
+      );
+      currentList = [];
+    }
+  };
+
+  rawLines.forEach((line, index) => {
+    const trimmed = line.trim();
+    if (!trimmed) {
+      flushList(index);
+      return;
+    }
+
+    if (trimmed.startsWith("- ") || trimmed.startsWith("* ")) {
+      currentList.push(trimmed.slice(2).trim());
+    } else {
+      flushList(index);
+      if (trimmed.startsWith("### ")) {
+        blocks.push(
+          <h4 key={`h-${index}`} className="summary-subhead">
+            {parseInlineMarkdown(trimmed.replace(/^###\s+/, ""))}
+          </h4>
+        );
+      } else if (trimmed.startsWith("## ")) {
+        blocks.push(
+          <h4 key={`h-${index}`} className="summary-subhead">
+            {parseInlineMarkdown(trimmed.replace(/^##\s+/, ""))}
+          </h4>
+        );
+      } else if (trimmed.startsWith("# ")) {
+        blocks.push(
+          <h4 key={`h-${index}`} className="summary-subhead">
+            {parseInlineMarkdown(trimmed.replace(/^#\s+/, ""))}
+          </h4>
+        );
+      } else if (trimmed.startsWith("*") && trimmed.endsWith("*") && !trimmed.startsWith("**")) {
+        blocks.push(
+          <p key={`notice-${index}`} className="summary-notice">
+            <em>{trimmed.slice(1, -1)}</em>
+          </p>
+        );
+      } else {
+        blocks.push(
+          <p key={`p-${index}`} className="summary-para">
+            {parseInlineMarkdown(trimmed)}
+          </p>
+        );
+      }
+    }
+  });
+
+  flushList(rawLines.length);
+
+  return <div className="formatted-summary-content">{blocks}</div>;
+}
+
 export default function AXONDashboard() {
   // Navigation & Theme States
   const [activeTab, setActiveTab] = useState<TabType>("lab-reports");
   const [theme, setTheme] = useState<"light" | "dark">("light");
-  const [isSidebarOpen, setIsSidebarOpen] = useState<boolean>(true);
-  const [isGuest, setIsGuest] = useState<boolean>(false);
+  const [isSidebarOpen, setIsSidebarOpen] = useState<boolean>(false);
 
-  // Authentication & Session States
+  // Authentication & Session States (token kept in memory only so refresh/reopen always requires sign-in)
   const [token, setToken] = useState<string | null>(null);
   const [userEmail, setUserEmail] = useState<string | null>(null);
+  const [rememberedAccounts, setRememberedAccounts] = useState<Array<{ email: string; lastUsed: string }>>([]);
   const [userProfile, setUserProfile] = useState<UserProfile | null>(null);
   const [reportHistory, setReportHistory] = useState<HistoricalReport[]>([]);
+  const [patients, setPatients] = useState<Array<{
+    id: number;
+    display_name: string;
+    relation_type?: string;
+    biological_sex?: string | null;
+    age?: number | null;
+    medical_record_number?: string | null;
+    is_default?: boolean;
+    report_count: number;
+  }>>([]);
+  const [selectedPatientId, setSelectedPatientId] = useState<number | null>(null);
+  const [unassignedReports, setUnassignedReports] = useState<HistoricalReport[]>([]);
+  const [patientTrendsData, setPatientTrendsData] = useState<{
+    patient_id: number;
+    patient_name: string;
+    report_count: number;
+    available_biomarkers: string[];
+    trends: Record<string, {
+      biomarker_name: string;
+      unit: string;
+      point_count: number;
+      latest_value: number;
+      latest_status: string;
+      delta_from_baseline: number;
+      percentage_change: number;
+      direction: string;
+      points: Array<{ date: string; value: number; unit: string; min_normal: number | null; max_normal: number | null; status: string }>;
+    }>;
+    latest_risk_patterns: string[];
+    latest_patient_summary?: string | null;
+    excluded_notes: string[];
+  } | null>(null);
+  const [pendingPatientConfirmation, setPendingPatientConfirmation] = useState<{
+    rawAnalysis: any;
+    reason: string;
+    hints?: { detected_name?: string | null; detected_mrn?: string | null; detected_sex?: string | null; detected_age?: number | null; detected_report_date?: string | null } | null;
+  } | null>(null);
+  const [confirmTargetPatientId, setConfirmTargetPatientId] = useState<number | "new">("new");
+  const [newPatientName, setNewPatientName] = useState<string>("");
+  const [newPatientRelation, setNewPatientRelation] = useState<string>("family");
+  const [newPatientSex, setNewPatientSex] = useState<string>("");
+  const [showAddPatientBar, setShowAddPatientBar] = useState<boolean>(false);
 
   // Engine configuration (Local Offline vs Cloud AI)
   const [engineMode, setEngineMode] = useState<"local" | "cloud">("local");
-  const [geminiApiKey, setGeminiApiKey] = useState<string>("" );
 
   // ==========================================
   // LAB REPORTS STATE (PERSISTENT & SEPARATE)
@@ -130,6 +358,22 @@ export default function AXONDashboard() {
   const [labDragOver, setLabDragOver] = useState<boolean>(false);
   const [labMismatchNotice, setLabMismatchNotice] = useState<{ message: string; file: File } | null>(null);
   const labRequestIdRef = useRef<number>(0);
+  const [ocrStatus, setOcrStatus] = useState<{
+    tesseract_available: boolean;
+    easyocr_available: boolean;
+    has_offline_ocr: boolean;
+    primary_engine: string;
+    supported_offline_formats: string[];
+  } | null>(null);
+
+  useEffect(() => {
+    fetch(`${API_URL}/api/system/ocr-status`)
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (data) setOcrStatus(data);
+      })
+      .catch(() => { });
+  }, []);
 
   // ==========================================
   // SCAN REPORTS STATE (PERSISTENT & SEPARATE)
@@ -141,7 +385,7 @@ export default function AXONDashboard() {
   const [scanInputMode, setScanInputMode] = useState<"image" | "text">("image");
   const [scanImagePreview, setScanImagePreview] = useState<string | null>(null);
   const [scanReportText, setScanReportText] = useState<string>("");
-  const [scanFindingTab, setScanFindingTab] = useState<"abnormal" | "incidental" | "normal">("abnormal");
+  const [scanFindingTab, setScanFindingTab] = useState<"abnormal" | "incidental" | "normal" | "unreviewed">("abnormal");
   const [expandedScanFindings, setExpandedScanFindings] = useState<Record<string, boolean>>({});
   const [scanDragOver, setScanDragOver] = useState<boolean>(false);
   const [scanMismatchNotice, setScanMismatchNotice] = useState<{ message: string; file: File } | null>(null);
@@ -188,7 +432,7 @@ export default function AXONDashboard() {
   const scanFileInputRef = useRef<HTMLInputElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
 
-  // Initialize theme & stored credentials
+  // Initialize theme & remembered account emails (NEVER restore auth session/tokens automatically)
   useEffect(() => {
     const savedTheme = localStorage.getItem("axon_theme") || "light";
     setTheme(savedTheme as "light" | "dark");
@@ -198,17 +442,26 @@ export default function AXONDashboard() {
       document.documentElement.classList.remove("dark-theme");
     }
 
-    const storedToken = localStorage.getItem("axon_auth_token");
-    const storedEmail = localStorage.getItem("axon_auth_email");
-    if (storedToken && storedEmail) {
-      setToken(storedToken);
-      setUserEmail(storedEmail);
-      fetchUserProfile(storedToken);
-      fetchReportHistory(storedToken);
-    }
+    // Clear any legacy persistent session token so startup/refresh always requires login
+    localStorage.removeItem("axon_auth_token");
+    localStorage.removeItem("axon_auth_email");
+    localStorage.removeItem("axon_gemini_api_key");
 
-    const savedKey = localStorage.getItem("axon_gemini_api_key") || "";
-    setGeminiApiKey(savedKey);
+    try {
+      const rawAccounts = localStorage.getItem("axon_remembered_accounts");
+      if (rawAccounts) {
+        const parsed = JSON.parse(rawAccounts);
+        if (Array.isArray(parsed)) {
+          setRememberedAccounts(
+            parsed
+              .filter((item) => item && typeof item.email === "string" && item.email.trim().length > 0)
+              .map((item) => ({ email: item.email.trim().toLowerCase(), lastUsed: String(item.lastUsed || "") }))
+          );
+        }
+      }
+    } catch {
+      // Ignore malformed stored list
+    }
   }, []);
 
   useEffect(() => {
@@ -224,6 +477,9 @@ export default function AXONDashboard() {
   }, [chatHistory]);
 
   const availableBiomarkers = React.useMemo(() => {
+    if (patientTrendsData && patientTrendsData.available_biomarkers.length > 0) {
+      return patientTrendsData.available_biomarkers;
+    }
     const names = new Set<string>();
     reportHistory
       .filter((r) => r.report_type !== "scan")
@@ -234,7 +490,7 @@ export default function AXONDashboard() {
       activeLabReport.metrics.forEach((m) => names.add(m.biomarker_name));
     }
     return Array.from(names);
-  }, [reportHistory, activeLabReport]);
+  }, [patientTrendsData, reportHistory, activeLabReport]);
 
   useEffect(() => {
     if (availableBiomarkers.length > 0 && !availableBiomarkers.includes(selectedTrendBiomarker)) {
@@ -279,9 +535,41 @@ export default function AXONDashboard() {
     }
   };
 
-  const fetchReportHistory = async (authToken: string) => {
+  const fetchPatientTrends = async (authToken: string, pid: number) => {
     try {
-      const res = await fetch(`${API_URL}/api/metrics/history`, {
+      const res = await fetch(`${API_URL}/api/patients/${pid}/trends`, {
+        headers: { Authorization: `Bearer ${authToken}` },
+      });
+      if (res.ok) {
+        const data = await res.json();
+        setPatientTrendsData(data);
+      }
+    } catch (err) {
+      console.error("Error fetching patient trends", err);
+    }
+  };
+
+  const fetchUnassignedReports = async (authToken: string) => {
+    try {
+      const res = await fetch(`${API_URL}/api/metrics/history?include_unassigned=true`, {
+        headers: { Authorization: `Bearer ${authToken}` },
+      });
+      if (res.ok) {
+        const data = await res.json();
+        setUnassignedReports(data || []);
+      }
+    } catch (err) {
+      console.error("Error fetching unassigned reports", err);
+    }
+  };
+
+  const fetchReportHistory = async (authToken: string, pid?: number | null) => {
+    try {
+      const targetPid = pid ?? selectedPatientId;
+      const url = targetPid
+        ? `${API_URL}/api/metrics/history?patient_id=${targetPid}`
+        : `${API_URL}/api/metrics/history`;
+      const res = await fetch(url, {
         headers: { Authorization: `Bearer ${authToken}` },
       });
       if (res.ok) {
@@ -293,33 +581,158 @@ export default function AXONDashboard() {
     }
   };
 
+  const initializePatientContext = async (authToken: string, preferredPid?: number | null) => {
+    try {
+      const res = await fetch(`${API_URL}/api/patients`, {
+        headers: { Authorization: `Bearer ${authToken}` },
+      });
+      if (res.status === 401) {
+        handleLogout("Your session expired. Please sign in again.");
+        return;
+      }
+      if (res.ok) {
+        const data = await res.json();
+        const list = data.patients || [];
+        setPatients(list);
+        const active =
+          (preferredPid && list.find((p: any) => p.id === preferredPid)) ||
+          list.find((p: any) => p.is_default) ||
+          list[0] ||
+          null;
+        if (active) {
+          setSelectedPatientId(active.id);
+          await Promise.all([
+            fetchReportHistory(authToken, active.id),
+            fetchPatientTrends(authToken, active.id),
+          ]);
+        }
+        if ((data.unassigned_report_count || 0) > 0) {
+          fetchUnassignedReports(authToken);
+        } else {
+          setUnassignedReports([]);
+        }
+      }
+    } catch (err) {
+      console.error("Error loading patient profiles", err);
+    }
+  };
+
+  const handleSwitchPatient = async (nextPatientId: number) => {
+    // Clear ALL previous patient state immediately so zero data from prior patient persists
+    setSelectedPatientId(nextPatientId);
+    setActiveLabReport(null);
+    setActiveScanResult(null);
+    setReportHistory([]);
+    setPatientTrendsData(null);
+    setChatHistory([]);
+    setPendingPatientConfirmation(null);
+    setLabErrorMessage(null);
+    setScanErrorMessage(null);
+
+    if (token) {
+      await Promise.all([
+        fetchReportHistory(token, nextPatientId),
+        fetchPatientTrends(token, nextPatientId),
+      ]);
+    }
+  };
+
+  const handleCreatePatient = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!token || !newPatientName.trim()) return;
+    try {
+      const res = await fetch(`${API_URL}/api/patients`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+        body: JSON.stringify({
+          display_name: newPatientName.trim(),
+          relation_type: newPatientRelation,
+          biological_sex: newPatientSex || null,
+        }),
+      });
+      if (res.ok) {
+        const created = await res.json();
+        setNewPatientName("");
+        setNewPatientSex("");
+        setShowAddPatientBar(false);
+        await initializePatientContext(token, created.id);
+        await handleSwitchPatient(created.id);
+      }
+    } catch (err) {
+      console.error("Error creating patient", err);
+    }
+  };
+
+  const handleAssignUnassignedReport = async (reportIdStr: string, targetPatientId: number) => {
+    if (!token) return;
+    const numericId = Number(String(reportIdStr).replace("report-", ""));
+    if (!numericId) return;
+    const res = await fetch(`${API_URL}/api/reports/${numericId}/assign-patient`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ patient_id: targetPatientId }),
+    });
+    if (res.ok) {
+      await initializePatientContext(token, selectedPatientId || targetPatientId);
+    }
+  };
+
+  const saveRememberedAccount = (emailToRemember: string) => {
+    const clean = emailToRemember.trim().toLowerCase();
+    if (!clean) return;
+    const nowIso = new Date().toISOString();
+    setRememberedAccounts((prev) => {
+      const updated = [{ email: clean, lastUsed: nowIso }, ...prev.filter((a) => a.email !== clean)].slice(0, 8);
+      try {
+        localStorage.setItem("axon_remembered_accounts", JSON.stringify(updated));
+      } catch {
+        // Ignore storage quota errors
+      }
+      return updated;
+    });
+  };
+
   const handleAuthSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setLabErrorMessage(null);
     setScanErrorMessage(null);
 
+    const cleanEmail = authEmail.trim().toLowerCase();
     const endpoint = authMode === "login" ? `${API_URL}/api/auth/login` : `${API_URL}/api/auth/register`;
     try {
       const res = await fetch(endpoint, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ email: authEmail, password: authPassword }),
+        body: JSON.stringify({ email: cleanEmail, password: authPassword }),
       });
 
       const data = await res.json();
       if (!res.ok) {
         throw new Error(data.detail || "Authentication request failed.");
       }
+      if (!data.access_token) {
+        throw new Error("Server did not return a valid session token.");
+      }
+
+      // Reset any prior session state before setting new account context
+      setReportHistory([]);
+      setPatients([]);
+      setSelectedPatientId(null);
+      setPatientTrendsData(null);
+      setUnassignedReports([]);
+      setActiveLabReport(null);
+      setActiveScanResult(null);
+      setChatHistory([]);
+      setPendingPatientConfirmation(null);
 
       setToken(data.access_token);
-      setUserEmail(authEmail);
-      localStorage.setItem("axon_auth_token", data.access_token);
-      localStorage.setItem("axon_auth_email", authEmail);
+      setUserEmail(cleanEmail);
+      setAuthPassword("");
+      saveRememberedAccount(cleanEmail);
 
       setIsAuthOpen(false);
-      setIsGuest(false);
       fetchUserProfile(data.access_token);
-      fetchReportHistory(data.access_token);
+      initializePatientContext(data.access_token);
     } catch (err: any) {
       setLabErrorMessage(err.message || "Failed to complete authentication.");
     }
@@ -346,14 +759,29 @@ export default function AXONDashboard() {
     }
   };
 
-  const handleLogout = () => {
+  const handleLogout = (notice?: string) => {
     setToken(null);
     setUserEmail(null);
     setUserProfile(null);
     setReportHistory([]);
+    setPatients([]);
+    setSelectedPatientId(null);
+    setPatientTrendsData(null);
+    setUnassignedReports([]);
+    setPendingPatientConfirmation(null);
+    setActiveLabReport(null);
+    setActiveScanResult(null);
+    setChatHistory([]);
+    setCurrentMessage("");
+    setScanReportText("");
+    setAuthEmail("");
+    setAuthPassword("");
+    setIsSidebarOpen(false);
+    setLabErrorMessage(notice || null);
+    setScanErrorMessage(null);
     localStorage.removeItem("axon_auth_token");
     localStorage.removeItem("axon_auth_email");
-    setIsGuest(false);
+    // Preserve axon_remembered_accounts intentionally so user emails stay available on Login screen
     setActiveTab("lab-reports");
   };
 
@@ -485,11 +913,13 @@ export default function AXONDashboard() {
     formData.append("file", file);
     formData.append("language", labLanguage);
     formData.append("mode", engineMode);
+    if (selectedPatientId !== null) {
+      formData.append("patient_id", String(selectedPatientId));
+      formData.append("confirm_patient", "false");
+    }
 
     const headers: Record<string, string> = {};
     if (token) headers["Authorization"] = `Bearer ${token}`;
-    const savedKey = localStorage.getItem("axon_gemini_api_key") || "";
-    if (savedKey) headers["X-Gemini-API-Key"] = savedKey;
 
     try {
       const res = await fetch(`${API_URL}/api/analyze-report`, {
@@ -502,6 +932,11 @@ export default function AXONDashboard() {
 
       // Guard against race conditions if user uploaded a newer file in quick succession
       if (currentReqId !== labRequestIdRef.current) return;
+
+      if (res.status === 401) {
+        handleLogout("Your session expired. Please sign in again.");
+        return;
+      }
 
       if (!res.ok) {
         setActiveLabReport(null);
@@ -517,7 +952,7 @@ export default function AXONDashboard() {
       }
 
       const reportPayload: HistoricalReport = {
-        id: `report-${Date.now()}`,
+        id: data.report_id || `report-${Date.now()}`,
         filename: data.filename,
         date: new Date().toISOString().split("T")[0],
         report_type: "lab",
@@ -537,8 +972,20 @@ export default function AXONDashboard() {
       setActiveLabReport(reportPayload);
       setChatContextType("lab");
 
-      if (token) {
-        fetchReportHistory(token);
+      if (token && data.requires_patient_confirmation) {
+        setConfirmTargetPatientId(selectedPatientId ?? (patients[0]?.id || "new"));
+        setNewPatientName(data.detected_patient_hints?.detected_name || "");
+        setNewPatientSex(data.detected_patient_hints?.detected_sex || "");
+        setPendingPatientConfirmation({
+          rawAnalysis: data,
+          reason: data.patient_confirmation_reason || "Please confirm which patient profile owns this report before saving.",
+          hints: data.detected_patient_hints || null,
+        });
+      } else {
+        setPendingPatientConfirmation(null);
+        if (token) {
+          initializePatientContext(token, data.patient_id ?? selectedPatientId);
+        }
       }
     } catch (err: any) {
       if (currentReqId !== labRequestIdRef.current) return;
@@ -743,11 +1190,10 @@ export default function AXONDashboard() {
     const formData = new FormData();
     formData.append("file", file);
     formData.append("language", scanLanguage);
+    formData.append("mode", engineMode);
 
     const headers: Record<string, string> = {};
     if (token) headers["Authorization"] = `Bearer ${token}`;
-    const savedKey = localStorage.getItem("axon_gemini_api_key") || "";
-    if (savedKey) headers["X-Gemini-API-Key"] = savedKey;
 
     try {
       const res = await fetch(`${API_URL}/api/analyze-scan-image`, {
@@ -772,7 +1218,7 @@ export default function AXONDashboard() {
         throw new Error(detail || "Failed to analyze the radiology scan report.");
       }
 
-      data.image_preview = file.type.startsWith("image/") ? URL.createObjectURL(file) : null;
+      data.image_preview = data.preview_image_base64 || (file.type.startsWith("image/") ? URL.createObjectURL(file) : null);
       data.report_type = "scan";
       setActiveScanResult(data);
       setChatContextType("scan");
@@ -807,8 +1253,6 @@ export default function AXONDashboard() {
 
     const headers: Record<string, string> = { "Content-Type": "application/json" };
     if (token) headers["Authorization"] = `Bearer ${token}`;
-    const savedKey = localStorage.getItem("axon_gemini_api_key") || "";
-    if (savedKey) headers["X-Gemini-API-Key"] = savedKey;
 
     try {
       const res = await fetch(`${API_URL}/api/analyze-scan`, {
@@ -817,6 +1261,7 @@ export default function AXONDashboard() {
         body: JSON.stringify({
           report_text: textToAnalyze,
           language: scanLanguage,
+          mode: engineMode,
         }),
       });
 
@@ -899,11 +1344,18 @@ IMPRESSION:
         language: labLanguage,
       };
 
+      const headers: Record<string, string> = { "Content-Type": "application/json" };
+      if (token) headers["Authorization"] = `Bearer ${token}`;
+
       const res = await fetch(`${API_URL}/api/v1/reports/export-pdf`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers,
         body: JSON.stringify(payload),
       });
+      if (res.status === 401) {
+        handleLogout("Your session expired. Please sign in again.");
+        return;
+      }
 
       if (!res.ok) throw new Error("Failed to generate PDF summary document.");
 
@@ -932,8 +1384,7 @@ IMPRESSION:
 
     try {
       const headers: Record<string, string> = { "Content-Type": "application/json" };
-      const savedKey = localStorage.getItem("axon_gemini_api_key") || "";
-      if (savedKey) headers["X-Gemini-API-Key"] = savedKey;
+      if (token) headers["Authorization"] = `Bearer ${token}`;
 
       const payload = {
         current_message: msgToSend,
@@ -942,6 +1393,9 @@ IMPRESSION:
         scan_context: chatContextType === "scan" ? activeScanResult : null,
         selected_tone: selectedTone,
         language: chatContextType === "lab" ? labLanguage : scanLanguage,
+        mode: engineMode,
+        report_id: chatContextType === "lab" ? activeLabReport?.id || null : activeScanResult?.id || null,
+        patient_id: selectedPatientId,
         chat_history: chatHistory.map((h) => ({
           role: h.role === "user" ? "user" : "model",
           content: h.content,
@@ -954,12 +1408,20 @@ IMPRESSION:
         body: JSON.stringify(payload),
       });
 
+      if (res.status === 401) {
+        handleLogout("Your session expired. Please sign in again.");
+        return;
+      }
+
       const data = await res.json();
       if (res.ok) {
         setChatHistory((prev) => [...prev, { role: "model", content: data.response }]);
         setChatDisclaimer(data.disclaimer);
       } else {
-        setChatHistory((prev) => [...prev, { role: "model", content: "Error: I couldn't reach the medical companion service." }]);
+        setChatHistory((prev) => [
+          ...prev,
+          { role: "model", content: data?.detail ? `Error: ${data.detail}` : "Error: I couldn't reach the medical companion service." },
+        ]);
       }
     } catch (err) {
       setChatHistory((prev) => [...prev, { role: "model", content: "Network error. Failed to send message." }]);
@@ -968,22 +1430,83 @@ IMPRESSION:
     }
   };
 
-  // Render SVG Trend Chart
+  const handleConfirmSavePendingReport = async () => {
+    if (!token || !pendingPatientConfirmation) return;
+    const isNew = confirmTargetPatientId === "new";
+    if (isNew && !newPatientName.trim()) {
+      setLabErrorMessage("Enter a display name for the new patient profile before saving.");
+      return;
+    }
+    const bodyPayload: any = {
+      analysis: pendingPatientConfirmation.rawAnalysis,
+      report_date: pendingPatientConfirmation.hints?.detected_report_date || null,
+    };
+    if (isNew) {
+      bodyPayload.new_patient = {
+        display_name: newPatientName.trim(),
+        relation_type: newPatientRelation,
+        biological_sex: newPatientSex || null,
+        age: pendingPatientConfirmation.hints?.detected_age || null,
+        medical_record_number: pendingPatientConfirmation.hints?.detected_mrn || null,
+      };
+    } else {
+      bodyPayload.patient_id = Number(confirmTargetPatientId);
+    }
+
+    const res = await fetch(`${API_URL}/api/reports/confirm-save`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+      body: JSON.stringify(bodyPayload),
+    });
+    if (res.ok) {
+      const saved = await res.json();
+      setPendingPatientConfirmation(null);
+      setNewPatientName("");
+      setNewPatientSex("");
+      await initializePatientContext(token, saved.patient_id);
+      if (saved.patient_id !== selectedPatientId) {
+        setSelectedPatientId(saved.patient_id);
+        await Promise.all([
+          fetchReportHistory(token, saved.patient_id),
+          fetchPatientTrends(token, saved.patient_id),
+        ]);
+      }
+    }
+  };
+
+  // Render SVG Trend Chart (strictly isolated to selected patient & verified unit-consistent points)
   const renderTrendChart = () => {
-    const dataPoints = reportHistory
-      .filter((r) => r.report_type !== "scan")
-      .map((report) => {
-        const metric = report.metrics?.find((m) => m.biomarker_name.toLowerCase() === selectedTrendBiomarker.toLowerCase());
-        return {
-          date: report.date,
-          value: metric ? metric.value : null,
-          unit: metric ? metric.unit : "",
-          min_normal: metric ? metric.min_normal : 0,
-          max_normal: metric ? metric.max_normal : 0,
-          status: metric ? metric.status : "",
-        };
-      })
-      .filter((dp) => dp.value !== null) as Array<{
+    const backendSeries = patientTrendsData?.trends?.[selectedTrendBiomarker];
+    const dataPoints = (
+      backendSeries
+        ? backendSeries.points.map((pt) => ({
+          date: pt.date,
+          value: pt.value,
+          unit: pt.unit,
+          min_normal: pt.min_normal ?? 0,
+          max_normal: pt.max_normal ?? 0,
+          status: pt.status,
+        }))
+        : reportHistory
+          .filter((r) => r.report_type !== "scan")
+          .map((report) => {
+            const metric = report.metrics?.find((m) => m.biomarker_name.toLowerCase() === selectedTrendBiomarker.toLowerCase());
+            const reliable =
+              metric &&
+              metric.value !== null &&
+              !metric.status.startsWith("Unreviewed") &&
+              metric.status !== "Unparseable / Missing";
+            return {
+              date: report.date,
+              value: reliable ? metric.value : null,
+              unit: metric ? metric.unit : "",
+              min_normal: metric ? metric.min_normal : 0,
+              max_normal: metric ? metric.max_normal : 0,
+              status: metric ? metric.status : "",
+            };
+          })
+          .filter((dp) => dp.value !== null)
+    ) as Array<{
       date: string;
       value: number;
       unit: string;
@@ -1128,9 +1651,24 @@ IMPRESSION:
 
               {/* Engine Status & Offline Indicator */}
               <div style={{ display: "flex", alignItems: "center", gap: "0.75rem", flexWrap: "wrap" }}>
-                <div className="engine-status-bar" title="Analysis executes locally on-device without cloud dependence">
+                <div
+                  className="engine-status-bar"
+                  title={
+                    engineMode === "local"
+                      ? ocrStatus?.has_offline_ocr
+                        ? "Local Analysis Engine: Offline OCR active"
+                        : "Local Analysis Engine: Searchable digital PDFs & text reports supported offline. Image OCR requires Tesseract or Cloud AI."
+                      : "Cloud Hybrid Engine: Enhanced with Gemini Multimodal Vision AI"
+                  }
+                >
                   <span className="status-dot-pip" />
-                  <span>Local Analysis Engine · Available Offline</span>
+                  <span>
+                    {engineMode === "local"
+                      ? ocrStatus?.has_offline_ocr
+                        ? "Local Analysis Engine · Offline (OCR Active)"
+                        : "Local Analysis Engine · Offline (Digital PDFs & Reports)"
+                      : "Cloud AI Engine · Gemini Multimodal Vision"}
+                  </span>
                 </div>
 
                 <div className="engine-segment-toggle">
@@ -1223,9 +1761,9 @@ IMPRESSION:
                     style={{ padding: "0.25rem 0.5rem", fontSize: "0.78rem" }}
                   >
                     <option value="English">English</option>
-                    <option value="Tamil">தமிழ் (Tamil)</option>
-                    <option value="Hindi">हिन्दी (Hindi)</option>
-                    <option value="Telugu">తెలుగు (Telugu)</option>
+                    <option value="Tamil">à®¤à®®à®¿à®´à¯ (Tamil)</option>
+                    <option value="Hindi">à¤¹à¤¿à¤¨à¥à¤¦à¥€ (Hindi)</option>
+                    <option value="Telugu">à°¤à±†à°²à±à°—à± (Telugu)</option>
                     <option value="Spanish">Español (Spanish)</option>
                     <option value="French">Français (French)</option>
                     <option value="German">Deutsch (German)</option>
@@ -1269,8 +1807,25 @@ IMPRESSION:
 
             {/* Error Message */}
             {labErrorMessage && !labUploading && (
-              <div className="card" style={{ borderLeft: "3px solid var(--status-critical-text)", background: "var(--status-critical-bg)", padding: "1rem 1.25rem" }}>
-                <p style={{ color: "var(--status-critical-text)", fontSize: "0.86rem", fontWeight: 500 }}>{labErrorMessage}</p>
+              <div className="card" style={{ borderLeft: "3px solid var(--status-critical-text)", background: "var(--status-critical-bg)", padding: "1rem 1.25rem", marginBottom: "1.25rem" }}>
+                <p style={{ color: "var(--status-critical-text)", fontSize: "0.86rem", fontWeight: 500, lineHeight: 1.5 }}>{labErrorMessage}</p>
+                {(labErrorMessage.includes("OCR_ENGINE_UNAVAILABLE") || labErrorMessage.includes("SCANNED_PDF_REQUIRES_OCR")) && (
+                  <div style={{ marginTop: "0.75rem", display: "flex", gap: "0.75rem", alignItems: "center", flexWrap: "wrap" }}>
+                    <button
+                      className="btn btn-secondary"
+                      style={{ fontSize: "0.82rem", padding: "0.35rem 0.75rem" }}
+                      onClick={() => {
+                        setEngineMode("cloud");
+                        setLabErrorMessage(null);
+                      }}
+                    >
+                      Switch to Cloud AI Mode
+                    </button>
+                    <span style={{ fontSize: "0.8rem", color: "var(--text-muted)" }}>
+                      or upload a searchable digital PDF report
+                    </span>
+                  </div>
+                )}
               </div>
             )}
 
@@ -1350,6 +1905,66 @@ IMPRESSION:
               </div>
             )}
 
+            {/* PATIENT CONFIRMATION GUARD BEFORE SAVING TO TRENDS */}
+            {pendingPatientConfirmation && token && (
+              <div className="card" style={{ borderLeft: "4px solid var(--accent-primary)", background: "var(--bg-secondary)", display: "flex", flexDirection: "column", gap: "0.75rem" }}>
+                <div style={{ display: "flex", justifyContent: "space-between", alignItems: "flex-start", gap: "0.75rem", flexWrap: "wrap" }}>
+                  <div>
+                    <h4 style={{ fontSize: "0.95rem", fontWeight: 600, color: "var(--text-primary)" }}>Confirm Patient Ownership Before Saving</h4>
+                    <p style={{ fontSize: "0.82rem", color: "var(--text-secondary)", marginTop: "0.2rem" }}>
+                      {pendingPatientConfirmation.reason}
+                    </p>
+                    {pendingPatientConfirmation.hints && (pendingPatientConfirmation.hints.detected_name || pendingPatientConfirmation.hints.detected_mrn || pendingPatientConfirmation.hints.detected_sex) && (
+                      <p style={{ fontSize: "0.78rem", color: "var(--text-muted)", marginTop: "0.25rem" }}>
+                        Detected clues: {pendingPatientConfirmation.hints.detected_name ? `Name: ${pendingPatientConfirmation.hints.detected_name} · ` : ""}
+                        {pendingPatientConfirmation.hints.detected_mrn ? `ID: ${pendingPatientConfirmation.hints.detected_mrn} · ` : ""}
+                        {pendingPatientConfirmation.hints.detected_sex ? `Sex: ${pendingPatientConfirmation.hints.detected_sex}` : ""}
+                      </p>
+                    )}
+                  </div>
+                  <button className="btn btn-ghost btn-sm" onClick={() => setPendingPatientConfirmation(null)}>
+                    Keep Unsaved (View Only)
+                  </button>
+                </div>
+                <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap", alignItems: "center" }}>
+                  <select
+                    className="select-input"
+                    value={confirmTargetPatientId}
+                    onChange={(e) => setConfirmTargetPatientId(e.target.value === "new" ? "new" : Number(e.target.value))}
+                  >
+                    {patients.map((p) => (
+                      <option key={p.id} value={p.id}>Assign to: {p.display_name}</option>
+                    ))}
+                    <option value="new">+ Create New Patient Profile</option>
+                  </select>
+                  {confirmTargetPatientId === "new" && (
+                    <>
+                      <input
+                        type="text"
+                        placeholder="Patient profile label (e.g. Father)"
+                        value={newPatientName}
+                        onChange={(e) => setNewPatientName(e.target.value)}
+                        className="chat-input"
+                        style={{ maxWidth: "220px", padding: "0.4rem 0.65rem" }}
+                      />
+                      <select
+                        className="select-input"
+                        value={newPatientSex}
+                        onChange={(e) => setNewPatientSex(e.target.value)}
+                      >
+                        <option value="">Sex (Optional)</option>
+                        <option value="Male">Male</option>
+                        <option value="Female">Female</option>
+                      </select>
+                    </>
+                  )}
+                  <button className="btn btn-primary btn-sm" onClick={handleConfirmSavePendingReport}>
+                    Confirm & Save to Patient Record
+                  </button>
+                </div>
+              </div>
+            )}
+
             {/* LAB RESULTS PRESENTATION (SAVANA CLINICAL CLARITY) */}
             {activeLabReport && !labUploading && (
               <div style={{ display: "flex", flexDirection: "column", gap: "1.25rem" }}>
@@ -1426,7 +2041,7 @@ IMPRESSION:
                       </svg>
                       Plain-Language Summary ({labLanguage})
                     </h3>
-                    <p style={{ whiteSpace: "pre-line" }}>{activeLabReport.patient_summary}</p>
+                    <FormattedPatientSummary content={activeLabReport.patient_summary} />
                   </div>
                 )}
 
@@ -1497,11 +2112,7 @@ IMPRESSION:
                                 {metric.unit}
                               </td>
                               <td style={{ color: "var(--text-secondary)", fontSize: "0.82rem" }}>
-                                {metric.min_normal !== null && metric.max_normal !== null && metric.max_normal < 90000
-                                  ? `${metric.min_normal} – ${metric.max_normal} ${metric.unit}`
-                                  : metric.requires_review
-                                  ? "Clinical Review Required"
-                                  : "Standard Bounds"}
+                                {formatMetricReferenceRange(metric)}
                               </td>
                               <td>
                                 <span className={`status-badge-pill ${badgeClass}`}>
@@ -1511,13 +2122,24 @@ IMPRESSION:
                               <td style={{ maxWidth: "360px", fontSize: "0.82rem", color: "var(--text-secondary)", lineHeight: 1.45 }}>
                                 {metric.critical_reason ? (
                                   <span style={{ color: "var(--status-critical-text)", fontWeight: 600 }}>{metric.critical_reason}</span>
-                                ) : metric.description ? (
-                                  metric.description
-                                ) : (
-                                  statusLower === "normal"
-                                    ? "Result falls comfortably within normal clinical reference range."
-                                    : "Value deviates from standard guidelines. Review with your physician."
-                                )}
+                                ) : (() => {
+                                  const cleanDesc = (metric.description || "")
+                                    .replace(/\[Printed Ref Range:[^\]]+\]\s*/i, "")
+                                    .trim();
+                                  const refLabel = metric.reference_source === "printed_report" || metric.reference_source === "Lab Report"
+                                    ? "printed report range"
+                                    : "reference range";
+                                  if (statusLower === "normal") {
+                                    return `Within ${refLabel}.`;
+                                  }
+                                  if (statusLower === "low") {
+                                    return `Below ${refLabel}. Discuss with your healthcare professional.`;
+                                  }
+                                  if (statusLower === "high") {
+                                    return `Above ${refLabel}. Discuss with your healthcare professional.`;
+                                  }
+                                  return cleanDesc || "This result needs further review before it can be interpreted.";
+                                })()}
                               </td>
                             </tr>
                           );
@@ -1568,7 +2190,7 @@ IMPRESSION:
 
                           <div>
                             <div className="biomarker-range">
-                              Target: {metric.min_normal !== null && metric.max_normal !== null && metric.max_normal < 90000 ? `${metric.min_normal} – ${metric.max_normal} ${metric.unit}` : "Standard Bounds"}
+                              Target: {formatMetricReferenceRange(metric)}
                             </div>
                             {metric.description && (
                               <>
@@ -1728,9 +2350,9 @@ IMPRESSION:
                     style={{ padding: "0.3rem 0.6rem", fontSize: "0.8rem" }}
                   >
                     <option value="English">English</option>
-                    <option value="Tamil">தமிழ் (Tamil)</option>
-                    <option value="Hindi">हिन्दी (Hindi)</option>
-                    <option value="Telugu">తెలుగు (Telugu)</option>
+                    <option value="Tamil">à®¤à®®à®¿à®´à¯ (Tamil)</option>
+                    <option value="Hindi">à¤¹à¤¿à¤¨à¥à¤¦à¥€ (Hindi)</option>
+                    <option value="Telugu">à°¤à±†à°²à±à°—à± (Telugu)</option>
                     <option value="Spanish">Español (Spanish)</option>
                     <option value="French">Français (French)</option>
                     <option value="German">Deutsch (German)</option>
@@ -1757,14 +2379,14 @@ IMPRESSION:
                       </svg>
                     </div>
                     <div className="lab-drop-meta">
-                      <h3>Upload medical scan document</h3>
-                      <p>Supports X-Ray, CT, MRI, Ultrasound, Mammogram reports as PDF, JPG, PNG, or DICOM exports</p>
+                      <h3>Upload medical scan report or image</h3>
+                      <p>Supports written radiology reports (PDF, PNG, JPG) and X-Ray, CT, MRI, Ultrasound images (PNG, JPG, DICOM .dcm)</p>
                     </div>
                     <input
                       type="file"
                       ref={scanFileInputRef}
                       style={{ display: "none" }}
-                      accept="application/pdf,image/png,image/jpeg,image/jpg,image/webp"
+                      accept="application/pdf,application/dicom,.dcm,image/png,image/jpeg,image/jpg,image/webp"
                       onChange={onScanFileSelect}
                     />
                   </div>
@@ -1856,6 +2478,59 @@ IMPRESSION:
                   )}
                 </div>
 
+                {/* Honest Classification, Quality & Diagnostic Scope Banner */}
+                <div style={{ background: "var(--bg-secondary)", padding: "0.85rem 1rem", borderRadius: "var(--radius-sm)", border: "1px solid var(--card-border-subtle)", display: "flex", flexDirection: "column", gap: "0.45rem" }}>
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", flexWrap: "wrap", gap: "0.5rem" }}>
+                    <span style={{ fontSize: "0.78rem", fontWeight: 600, color: "var(--text-primary)" }}>
+                      Input Type:{" "}
+                      {activeScanResult.input_classification === "written_radiology_report"
+                        ? "Written Radiology Report (Parsed & Translated)"
+                        : activeScanResult.input_classification === "unsuitable_or_unreadable"
+                          ? "Image Unsuitable / Unreadable for Interpretation"
+                          : "Medical Scan Image (Raw Pixels)"}
+                    </span>
+                    <span className={`status-badge-pill ${activeScanResult.is_diagnostic_interpretation_performed ? "high" : activeScanResult.input_classification === "written_radiology_report" ? "normal" : "low"}`}>
+                      {activeScanResult.interpretation_status === "cloud_vision_assisted"
+                        ? "Cloud AI Visual Review (Unconfirmed)"
+                        : activeScanResult.input_classification === "written_radiology_report"
+                          ? "Written Report Translated"
+                          : "Preprocessing Only — No Image Diagnosis"}
+                    </span>
+                  </div>
+                  {activeScanResult.analysis_scope && (
+                    <p style={{ fontSize: "0.8rem", color: "var(--text-secondary)" }}>{activeScanResult.analysis_scope}</p>
+                  )}
+                  {activeScanResult.image_quality && (
+                    <p style={{ fontSize: "0.78rem", color: "var(--text-muted)" }}>
+                      Image QA: {activeScanResult.image_quality.width_px}×{activeScanResult.image_quality.height_px} px ({activeScanResult.image_quality.format}) · Sharpness: {activeScanResult.image_quality.sharpness_score} · Contrast: {activeScanResult.image_quality.contrast_stddev} · Status: {activeScanResult.image_quality.suitability}
+                    </p>
+                  )}
+                  {activeScanResult.dicom_metadata && (
+                    <p style={{ fontSize: "0.78rem", color: "var(--text-muted)" }}>
+                      DICOM De-identification: {activeScanResult.dicom_metadata.pii_tags_redacted_count || 0} PII tag(s) scrubbed · Modality Tag: {activeScanResult.dicom_metadata.raw_modality}
+                    </p>
+                  )}
+                  {activeScanResult.preview_image_base64 && (
+                    <div style={{ marginTop: "0.25rem" }}>
+                      <img
+                        src={activeScanResult.preview_image_base64}
+                        alt="De-identified DICOM preview"
+                        style={{ maxHeight: "220px", borderRadius: "var(--radius-xs)", border: "1px solid var(--card-border-subtle)", background: "#000" }}
+                      />
+                    </div>
+                  )}
+                  {activeScanResult.limitation_reason && (
+                    <p style={{ fontSize: "0.8rem", color: "var(--status-high-text)", fontWeight: 500 }}>
+                      {activeScanResult.limitation_reason}
+                    </p>
+                  )}
+                  {activeScanResult.recommended_next_action && (
+                    <p style={{ fontSize: "0.8rem", color: "var(--accent-primary)" }}>
+                      <strong>Recommended Next Step:</strong> {activeScanResult.recommended_next_action}
+                    </p>
+                  )}
+                </div>
+
                 <div className="summary-panel">
                   <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: "0.5rem", flexWrap: "wrap", gap: "0.5rem" }}>
                     <h3>Plain-Language Summary ({scanLanguage})</h3>
@@ -1874,12 +2549,24 @@ IMPRESSION:
                   </p>
                   <div style={{ background: "var(--bg-secondary)", padding: "0.85rem", borderRadius: "var(--radius-xs)", border: "1px solid var(--card-border-subtle)" }}>
                     <strong style={{ fontSize: "0.82rem", color: "var(--accent-primary)", display: "block", marginBottom: "0.25rem" }}>
-                      Radiologist Impression Synthesis:
+                      {activeScanResult.input_classification === "written_radiology_report"
+                        ? "Radiologist Impression & Summary:"
+                        : activeScanResult.is_diagnostic_interpretation_performed
+                          ? "AI Visual Observation Summary (Requires Radiologist Confirmation):"
+                          : "Interpretation Scope & Limitations:"}
                     </strong>
                     <span style={{ fontSize: "0.86rem", color: "var(--text-primary)", lineHeight: 1.5 }}>
                       {activeScanResult.radiologist_impression_summary}
                     </span>
                   </div>
+                  {activeScanResult.extracted_report_text && (
+                    <details style={{ marginTop: "0.75rem", fontSize: "0.8rem", color: "var(--text-secondary)" }}>
+                      <summary style={{ cursor: "pointer", fontWeight: 600 }}>View Extracted Source Report Text</summary>
+                      <pre style={{ marginTop: "0.5rem", whiteSpace: "pre-wrap", background: "var(--bg-tertiary)", padding: "0.75rem", borderRadius: "var(--radius-xs)", fontSize: "0.78rem", lineHeight: 1.45 }}>
+                        {activeScanResult.extracted_report_text}
+                      </pre>
+                    </details>
+                  )}
                 </div>
 
                 {/* Findings-focused cards */}
@@ -1902,6 +2589,12 @@ IMPRESSION:
                       onClick={() => setScanFindingTab("normal")}
                     >
                       Normal / Ruled Out ({activeScanResult.findings_breakdown.filter((f) => f.category === "normal").length})
+                    </button>
+                    <button
+                      className={`engine-segment-btn ${scanFindingTab === "unreviewed" ? "active" : ""}`}
+                      onClick={() => setScanFindingTab("unreviewed")}
+                    >
+                      Unreviewed ({activeScanResult.findings_breakdown.filter((f) => f.category === "unreviewed").length})
                     </button>
                   </div>
 
@@ -1937,7 +2630,7 @@ IMPRESSION:
                             </div>
                           ))
                       ) : (
-                        <p style={{ color: "var(--text-muted)", fontSize: "0.85rem", fontStyle: "italic" }}>No abnormal findings detected.</p>
+                        <p style={{ color: "var(--text-muted)", fontSize: "0.85rem", fontStyle: "italic" }}>No findings have been medically classified as abnormal. The scan still requires professional review.</p>
                       )
                     )}
 
@@ -1971,6 +2664,22 @@ IMPRESSION:
                           ))
                       ) : (
                         <p style={{ color: "var(--text-muted)", fontSize: "0.85rem", fontStyle: "italic" }}>No specific normal entries recorded.</p>
+                      )
+                    )}
+                    {scanFindingTab === "unreviewed" && (
+                      activeScanResult.findings_breakdown.filter((f) => f.category === "unreviewed").length > 0 ? (
+                        activeScanResult.findings_breakdown
+                          .filter((f) => f.category === "unreviewed")
+                          .map((item, idx) => (
+                            <div key={idx} style={{ background: "var(--bg-tertiary)", border: "1px solid var(--card-border-subtle)", borderRadius: "var(--radius-sm)", padding: "1rem" }}>
+                              <span className="status-badge-pill low">Not medically interpreted</span>
+                              <strong style={{ display: "block", marginTop: "0.5rem", color: "var(--text-primary)" }}>{item.finding_text}</strong>
+                              <p style={{ marginTop: "0.4rem", fontSize: "0.82rem", color: "var(--text-secondary)" }}>{item.plain_english_explanation}</p>
+                              <p style={{ marginTop: "0.3rem", fontSize: "0.82rem", color: "var(--text-secondary)" }}>{item.clinical_significance}</p>
+                            </div>
+                          ))
+                      ) : (
+                        <p style={{ color: "var(--text-muted)", fontSize: "0.85rem", fontStyle: "italic" }}>No unreviewed findings.</p>
                       )
                     )}
                   </div>
@@ -2015,6 +2724,9 @@ IMPRESSION:
                       {chatContextType === "lab"
                         ? `Lab Context: ${activeLabReport ? activeLabReport.filename : "General (No Report)"}`
                         : `Scan Context: ${activeScanResult ? `${activeScanResult.scan_metadata.modality} (${activeScanResult.scan_metadata.body_region})` : "General (No Scan)"}`}
+                    </span>
+                    <span style={{ fontSize: "0.72rem", color: "var(--text-secondary)", padding: "0.12rem 0.45rem", border: "1px solid var(--border-subtle)", borderRadius: "var(--radius-pill)" }}>
+                      {engineMode === "cloud" ? "Cloud AI Mode" : "Local Offline Engine"}
                     </span>
                     {(activeLabReport || activeScanResult) && (
                       <button
@@ -2087,7 +2799,7 @@ IMPRESSION:
                 ) : (
                   chatHistory.map((chat, idx) => (
                     <div className={`chat-bubble ${chat.role === "user" ? "user" : "assistant"}`} key={idx}>
-                      {chat.content}
+                      {chat.role === "user" ? chat.content : <FormattedPatientSummary content={chat.content} />}
                     </div>
                   ))
                 )}
@@ -2218,6 +2930,38 @@ IMPRESSION:
                 })
               )}
             </div>
+
+            {unassignedReports.length > 0 && (
+              <div className="card" style={{ borderLeft: "3px solid var(--status-high-text)", display: "flex", flexDirection: "column", gap: "0.75rem" }}>
+                <div>
+                  <h4 style={{ fontSize: "0.95rem", fontWeight: 600, color: "var(--text-primary)" }}>
+                    Unassigned Historical Reports ({unassignedReports.length}) — Review Required
+                  </h4>
+                  <p style={{ fontSize: "0.8rem", color: "var(--text-secondary)" }}>
+                    These reports have no verified patient profile link and are excluded from Health Trends until assigned.
+                  </p>
+                </div>
+                {unassignedReports.map((rep) => (
+                  <div key={rep.id} style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "0.75rem", flexWrap: "wrap", padding: "0.5rem 0", borderTop: "1px solid var(--card-border-subtle)" }}>
+                    <div>
+                      <strong style={{ fontSize: "0.85rem" }}>{rep.filename}</strong>
+                      <span style={{ fontSize: "0.78rem", color: "var(--text-muted)", marginLeft: "0.5rem" }}>{rep.date}</span>
+                    </div>
+                    <div style={{ display: "flex", gap: "0.4rem", flexWrap: "wrap" }}>
+                      {patients.map((p) => (
+                        <button
+                          key={p.id}
+                          className="btn btn-secondary btn-sm"
+                          onClick={() => handleAssignUnassignedReport(rep.id, p.id)}
+                        >
+                          Assign to {p.display_name}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
         );
 
@@ -2225,12 +2969,17 @@ IMPRESSION:
       // PAGE 5: HEALTH TRENDS (PRESERVED)
       // ----------------------------------------------------
       case "trends":
+        const activePatientObj = patients.find((p) => p.id === selectedPatientId);
         return (
           <div className="content-gutter">
             <div className="page-intro">
               <div className="page-intro-titles">
                 <h2>Health Trends & Longitudinal Delta</h2>
-                <p>Track biological values across historical test uploads to visualize trends.</p>
+                <p>
+                  {activePatientObj
+                    ? `Patient-isolated trends for ${activePatientObj.display_name} (${patientTrendsData?.report_count ?? reportHistory.length} confirmed reports).`
+                    : "Track biological values across historical test uploads to visualize trends."}
+                </p>
               </div>
             </div>
 
@@ -2238,7 +2987,9 @@ IMPRESSION:
               <div className="chart-header">
                 <div>
                   <h3 style={{ fontSize: "0.98rem", fontWeight: 600 }}>Biomarker Chronological Graph</h3>
-                  <span style={{ fontSize: "0.78rem", color: "var(--text-muted)" }}>Plotting longitudinal data across recorded lab panels</span>
+                  <span style={{ fontSize: "0.78rem", color: "var(--text-muted)" }}>
+                    Plotting unit-verified longitudinal data for the selected patient only
+                  </span>
                 </div>
                 {availableBiomarkers.length > 0 ? (
                   <select
@@ -2253,6 +3004,18 @@ IMPRESSION:
                 ) : null}
               </div>
               {renderTrendChart()}
+              {patientTrendsData?.latest_risk_patterns && patientTrendsData.latest_risk_patterns.length > 0 && (
+                <div style={{ marginTop: "1rem", paddingTop: "0.85rem", borderTop: "1px solid var(--card-border-subtle)" }}>
+                  <h4 style={{ fontSize: "0.86rem", fontWeight: 600, marginBottom: "0.4rem" }}>
+                    Patient-Specific Clinical Pattern Summary ({patientTrendsData.patient_name})
+                  </h4>
+                  <ul style={{ paddingLeft: "1.2rem", fontSize: "0.8rem", color: "var(--text-secondary)", display: "flex", flexDirection: "column", gap: "0.25rem" }}>
+                    {patientTrendsData.latest_risk_patterns.map((r, i) => (
+                      <li key={i}>{r}</li>
+                    ))}
+                  </ul>
+                </div>
+              )}
             </div>
           </div>
         );
@@ -2266,7 +3029,7 @@ IMPRESSION:
             <div className="page-intro">
               <div className="page-intro-titles">
                 <h2>Settings & Preferences</h2>
-                <p>Configure theme interface, Google Gemini API parameters, and patient biological profile.</p>
+                <p>Configure theme appearance and patient biological profile.</p>
               </div>
             </div>
 
@@ -2286,26 +3049,6 @@ IMPRESSION:
                   >
                     Dark Theme
                   </button>
-                </div>
-              </div>
-
-              <div style={{ borderTop: "1px solid var(--card-border-subtle)", paddingTop: "1rem" }}>
-                <h4 style={{ fontSize: "0.9rem", fontWeight: 600, marginBottom: "0.6rem" }}>Gemini API Key (Optional)</h4>
-                <div style={{ maxWidth: "480px" }}>
-                  <input
-                    type="password"
-                    value={geminiApiKey}
-                    onChange={(e) => {
-                      setGeminiApiKey(e.target.value);
-                      localStorage.setItem("axon_gemini_api_key", e.target.value);
-                    }}
-                    placeholder="AIzaSy..."
-                    className="chat-input"
-                    style={{ width: "100%", fontFamily: "monospace" }}
-                  />
-                  <p style={{ fontSize: "0.76rem", color: "var(--text-muted)", marginTop: "0.35rem" }}>
-                    Stored locally in your browser. Enables cloud vision analysis and multilingual conversational depth.
-                  </p>
                 </div>
               </div>
 
@@ -2368,8 +3111,8 @@ IMPRESSION:
     }
   };
 
-  // Auth gate if user not signed in and hasn't selected guest
-  if (!token && !isGuest) {
+  // Strict authentication gate: always require sign-in before showing dashboard or clinical features
+  if (!token) {
     return (
       <div className="auth-page-wrapper">
         <div className="auth-container">
@@ -2389,20 +3132,21 @@ IMPRESSION:
               </p>
             </div>
             <div className="auth-hero-footer">
-              AXON Clinical Architecture · Offline First
+              AXON Clinical Architecture · Authenticated Offline First
             </div>
           </div>
 
           <div className="auth-form-card">
             <h2>{authMode === "login" ? "Sign In" : "Register Profile"}</h2>
-            <p>{authMode === "login" ? "Enter your clinical credentials" : "Create an account for longitudinal tracking"}</p>
+            <p>{authMode === "login" ? "Authenticate with your email and password to access AXON" : "Create an account for patient-isolated clinical tracking"}</p>
 
-            <form onSubmit={handleAuthSubmit}>
+            <form onSubmit={handleAuthSubmit} autoComplete="off">
               <div className="input-group">
                 <label>Email Address</label>
                 <input
                   type="email"
                   required
+                  autoComplete="off"
                   value={authEmail}
                   onChange={(e) => setAuthEmail(e.target.value)}
                   placeholder="clinician@example.com"
@@ -2413,6 +3157,7 @@ IMPRESSION:
                 <input
                   type="password"
                   required
+                  autoComplete="new-password"
                   value={authPassword}
                   onChange={(e) => setAuthPassword(e.target.value)}
                   placeholder="••••••••"
@@ -2431,29 +3176,16 @@ IMPRESSION:
                 {authMode === "login" ? (
                   <>
                     No account?{" "}
-                    <button type="button" onClick={() => { setAuthMode("register"); setLabErrorMessage(null); }}>Sign Up</button>
+                    <button type="button" onClick={() => { setAuthMode("register"); setAuthPassword(""); setLabErrorMessage(null); }}>Sign Up</button>
                   </>
                 ) : (
                   <>
                     Have an account?{" "}
-                    <button type="button" onClick={() => { setAuthMode("login"); setLabErrorMessage(null); }}>Sign In</button>
+                    <button type="button" onClick={() => { setAuthMode("login"); setAuthPassword(""); setLabErrorMessage(null); }}>Sign In</button>
                   </>
                 )}
               </div>
             </form>
-
-            <div className="guest-divider">or</div>
-
-            <button
-              className="btn btn-secondary"
-              style={{ width: "100%" }}
-              onClick={() => {
-                setIsGuest(true);
-                setLabErrorMessage(null);
-              }}
-            >
-              Continue in Demonstration Mode
-            </button>
           </div>
         </div>
       </div>
@@ -2463,7 +3195,7 @@ IMPRESSION:
   return (
     <div className={`app-wrapper ${!isSidebarOpen ? "sidebar-closed" : ""}`}>
       {/* SIDEBAR NAVIGATION SHELL */}
-      <aside className="sidebar">
+      <aside className="sidebar" id="axon-sidebar" aria-hidden={!isSidebarOpen}>
         <div className="sidebar-header">
           {/* Refined Brand Emblem */}
           <div className="brand-section">
@@ -2573,7 +3305,7 @@ IMPRESSION:
                 </span>
                 <span>Settings</span>
               </button>
-              <button className="sidebar-nav-item" onClick={handleLogout} style={{ color: "var(--status-critical-text)" }}>
+              <button className="sidebar-nav-item" onClick={() => handleLogout()} style={{ color: "var(--status-critical-text)" }}>
                 <span className="sidebar-icon">
                   <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
                     <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" />
@@ -2618,17 +3350,51 @@ IMPRESSION:
         {/* Top Header Bar */}
         <div className="top-bar">
           <div className="top-bar-title">
-            <button className="menu-toggle-btn" onClick={() => setIsSidebarOpen(!isSidebarOpen)} aria-label="Toggle Navigation Sidebar">
-              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-                <line x1="3" y1="12" x2="21" y2="12" />
-                <line x1="3" y1="6" x2="21" y2="6" />
-                <line x1="3" y1="18" x2="21" y2="18" />
+            <button
+              id="sidebar-toggle-btn"
+              type="button"
+              className="menu-toggle-btn"
+              onClick={() => setIsSidebarOpen((prev) => !prev)}
+              aria-label="Toggle Navigation Sidebar"
+              aria-expanded={isSidebarOpen}
+              aria-controls="axon-sidebar"
+              title={isSidebarOpen ? "Close Sidebar" : "Open Sidebar"}
+            >
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                <circle cx="12" cy="5" r="2" />
+                <circle cx="12" cy="12" r="2" />
+                <circle cx="12" cy="19" r="2" />
               </svg>
             </button>
             <span>AXON Clinical Console</span>
           </div>
 
-          <div style={{ display: "flex", alignItems: "center", gap: "0.5rem" }}>
+          <div style={{ display: "flex", alignItems: "center", gap: "0.5rem", flexWrap: "wrap" }}>
+            {token && patients.length > 0 && (
+              <div style={{ display: "flex", alignItems: "center", gap: "0.35rem" }}>
+                <select
+                  aria-label="Active Patient Profile"
+                  value={selectedPatientId ?? ""}
+                  onChange={(e) => handleSwitchPatient(Number(e.target.value))}
+                  className="select-input"
+                  style={{ fontSize: "0.78rem", padding: "0.3rem 0.55rem" }}
+                >
+                  {patients.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      Patient: {p.display_name} ({p.report_count})
+                    </option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  className="btn btn-ghost btn-sm"
+                  onClick={() => setShowAddPatientBar((prev) => !prev)}
+                  title="Add Patient Profile"
+                >
+                  + Patient
+                </button>
+              </div>
+            )}
             <button
               className="theme-toggle-btn"
               onClick={() => toggleTheme(theme === "light" ? "dark" : "light")}
@@ -2658,8 +3424,70 @@ IMPRESSION:
                 </>
               )}
             </button>
+            <button
+              type="button"
+              id="header-signout-btn"
+              className="btn btn-ghost btn-sm"
+              onClick={() => handleLogout()}
+              style={{ color: "var(--status-critical-text)", fontWeight: 600 }}
+              title="Sign Out"
+            >
+              Sign Out
+            </button>
           </div>
         </div>
+
+        {showAddPatientBar && token && (
+          <form
+            onSubmit={handleCreatePatient}
+            style={{
+              display: "flex",
+              gap: "0.5rem",
+              flexWrap: "wrap",
+              alignItems: "center",
+              background: "var(--bg-secondary)",
+              padding: "0.65rem 1rem",
+              borderRadius: "var(--radius-sm)",
+              border: "1px solid var(--card-border)",
+            }}
+          >
+            <input
+              type="text"
+              placeholder="Patient name / label (e.g. Mother)"
+              value={newPatientName}
+              onChange={(e) => setNewPatientName(e.target.value)}
+              className="chat-input"
+              style={{ maxWidth: "220px", padding: "0.35rem 0.6rem" }}
+              required
+            />
+            <select
+              className="select-input"
+              value={newPatientRelation}
+              onChange={(e) => setNewPatientRelation(e.target.value)}
+              style={{ padding: "0.35rem 0.55rem", fontSize: "0.8rem" }}
+            >
+              <option value="family">Family Member</option>
+              <option value="self">Self</option>
+              <option value="other">Other Patient</option>
+            </select>
+            <select
+              className="select-input"
+              value={newPatientSex}
+              onChange={(e) => setNewPatientSex(e.target.value)}
+              style={{ padding: "0.35rem 0.55rem", fontSize: "0.8rem" }}
+            >
+              <option value="">Sex (Optional)</option>
+              <option value="Male">Male</option>
+              <option value="Female">Female</option>
+            </select>
+            <button type="submit" className="btn btn-primary btn-sm">
+              Create & Switch
+            </button>
+            <button type="button" className="btn btn-ghost btn-sm" onClick={() => setShowAddPatientBar(false)}>
+              Cancel
+            </button>
+          </form>
+        )}
 
         {renderActiveView()}
       </main>
@@ -2768,3 +3596,5 @@ IMPRESSION:
     </div>
   );
 }
+
+

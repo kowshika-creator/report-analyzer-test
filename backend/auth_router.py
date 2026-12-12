@@ -3,9 +3,10 @@ import secrets
 from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, status, Request
 from fastapi.responses import RedirectResponse
+from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from sqlalchemy.orm import Session
 from pydantic import BaseModel
-from jose import jwt
+from jose import jwt, JWTError
 import bcrypt
 from datetime import datetime, timedelta
 from authlib.integrations.starlette_client import OAuth
@@ -23,6 +24,47 @@ router = APIRouter(
 SECRET_KEY = "AXON_SECURE_CLINICAL_SESSION_SIGNATURE_KEY"
 ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE_HOURS = 24
+_bearer_scheme = HTTPBearer(auto_error=False)
+
+
+def require_authenticated_user_id(
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(_bearer_scheme),
+    db: Session = Depends(get_db),
+) -> int:
+    """
+    Strictly validate Bearer JWT signature, expiration, and active SQLite user record.
+    Raises HTTP 401 on missing, malformed, expired, or unknown-user tokens.
+    """
+    if not credentials or not credentials.credentials:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authentication credentials required.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    try:
+        payload = jwt.decode(credentials.credentials, SECRET_KEY, algorithms=[ALGORITHM])
+        uid = payload.get("user_id")
+        if not uid:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Invalid authentication token payload.",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+    except JWTError:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid or expired authentication token.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+
+    user = db.query(models.User).filter(models.User.id == uid).first()
+    if not user:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Authenticated user record not found.",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    return user.id
 
 class UserAuthSchema(BaseModel):
     email: str
@@ -50,8 +92,18 @@ def register_user(credentials: UserAuthSchema, db: Session = Depends(get_db)):
     POST /api/auth/register
     Creates a new user record in SQLite after hashing credentials securely.
     """
-    # 1. Clean email formatting
-    email_clean = credentials.email.strip().lower()
+    # 1. Clean email formatting & basic input checks
+    email_clean = (credentials.email or "").strip().lower()
+    if "@" not in email_clean or "." not in email_clean.split("@")[-1]:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Please enter a valid email address."
+        )
+    if not credentials.password or len(credentials.password) < 6:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Password must be at least 6 characters long."
+        )
     
     # 2. Check if user already exists
     existing_user = db.query(models.User).filter(models.User.email == email_clean).first()
@@ -72,13 +124,40 @@ def register_user(credentials: UserAuthSchema, db: Session = Depends(get_db)):
         db.add(new_user)
         db.commit()
         db.refresh(new_user)
-        return {"status": "success", "message": "User registered successfully."}
+        access_token = create_access_token({
+            "sub": new_user.email,
+            "user_id": new_user.id,
+            "is_onboarded": new_user.is_onboarded
+        })
+        return {
+            "status": "success",
+            "message": "User registered successfully.",
+            "access_token": access_token,
+            "token_type": "bearer",
+            "email": new_user.email,
+            "is_onboarded": new_user.is_onboarded
+        }
     except Exception as e:
         db.rollback()
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Registration failed: {str(e)}"
         )
+
+
+@router.get("/verify")
+def verify_session(
+    user_id: int = Depends(require_authenticated_user_id),
+    db: Session = Depends(get_db),
+):
+    """Verify Bearer JWT token and return minimal non-sensitive account info."""
+    user = db.query(models.User).filter(models.User.id == user_id).first()
+    return {
+        "authenticated": True,
+        "user_id": user.id,
+        "email": user.email,
+        "is_onboarded": user.is_onboarded,
+    }
 
 @router.post("/login")
 def login_user(credentials: UserAuthSchema, db: Session = Depends(get_db)):

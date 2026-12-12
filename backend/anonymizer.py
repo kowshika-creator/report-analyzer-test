@@ -71,8 +71,9 @@ def anonymize_text(text: str) -> str:
     address_pattern = r'(?i)\b\d+(?:\s+[a-zA-Z0-9\.\-]+){1,5}\s+(?:street|st|avenue|ave|road|rd|blvd|lane|ln|drive|dr|court|ct|plaza|plz|highway|hwy|square|sq|way)\b'
     anonymized = re.sub(address_pattern, '[REDACTED_ADDRESS]', anonymized)
     
-    # 7. Redact ZIP / Postal Codes (5-digit or 5+4 digit formats)
-    zip_pattern = r'\b\d{5}(?:-\d{4})?\b'
-    anonymized = re.sub(zip_pattern, '[REDACTED_ZIP]', anonymized)
+    # 7. Redact ZIP / Postal Codes only when preceded by explicit ZIP/postal/address context
+    # (Avoids redacting 5-digit clinical lab counts such as WBC 10500 or upper ref 11000)
+    zip_pattern = r'(?i)\b(zip(?:\s*code)?|postal(?:\s*code)?|pin(?:\s*code)?)\s*[:\-\s=]\s*\d{5,6}(?:-\d{4})?\b'
+    anonymized = re.sub(zip_pattern, r'\1: [REDACTED_ZIP]', anonymized)
     
     return anonymized

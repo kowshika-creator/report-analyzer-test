@@ -1,0 +1,260 @@
+name: AXON 4-Pillar QA Suites (1,200 Test Cases)
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  # =========================================================================
+  # 1. VULNERABILITY TESTING (300 CASES)
+  # =========================================================================
+  vulnerability-testing:
+    name: Vulnerability Testing (300 Cases)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+          cache-dependency-path: 'backend/requirements.txt'
+
+      - name: Install Backend & Security QA Dependencies
+        run: |
+          sudo apt-get update && sudo apt-get install -y tesseract-ocr || true
+          python -m pip install --upgrade pip
+          pip install -r backend/requirements.txt
+          pip install openpyxl selenium requests pydicom pylibjpeg reportlab Pillow
+
+      - name: Execute 300 Vulnerability Test Cases
+        run: |
+          python qa_suites/run_all.py --suite vulnerability --output-dir qa_reports --fail-on-defect
+
+      - name: Upload AXON_Vulnerability_Test_Report.xlsx (Preserved on Failure)
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: AXON_Vulnerability_Test_Report
+          path: |
+            qa_reports/AXON_Vulnerability_Test_Report.xlsx
+            qa_reports/summary_vulnerability.json
+          retention-days: 30
+          if-no-files-found: error
+
+  # =========================================================================
+  # 2. LOAD TESTING (300 CASES)
+  # =========================================================================
+  load-testing:
+    name: Load Testing (300 Cases)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+          cache-dependency-path: 'backend/requirements.txt'
+
+      - name: Install Backend & Load QA Dependencies
+        run: |
+          sudo apt-get update && sudo apt-get install -y tesseract-ocr || true
+          python -m pip install --upgrade pip
+          pip install -r backend/requirements.txt
+          pip install openpyxl selenium requests pydicom pylibjpeg reportlab Pillow
+
+      - name: Execute 300 Load Test Cases
+        run: |
+          python qa_suites/run_all.py --suite load --output-dir qa_reports --fail-on-defect
+
+      - name: Upload AXON_Load_Test_Report.xlsx (Preserved on Failure)
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: AXON_Load_Test_Report
+          path: |
+            qa_reports/AXON_Load_Test_Report.xlsx
+            qa_reports/summary_load.json
+          retention-days: 30
+          if-no-files-found: error
+
+  # =========================================================================
+  # 3. APPIUM MOBILE TESTING (300 CASES)
+  # =========================================================================
+  appium-mobile-testing:
+    name: Appium Mobile Testing (300 Cases)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20 & Python 3.11
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+          cache-dependency-path: 'backend/requirements.txt'
+
+      - name: Install Backend, Mobile & Appium Dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r backend/requirements.txt
+          pip install openpyxl requests Pillow Appium-Python-Client reportlab
+          cd mobile_app && npm install --legacy-peer-deps
+
+      - name: Execute 300 Appium Mobile Test Cases
+        run: |
+          python qa_suites/run_all.py --suite appium --output-dir qa_reports --fail-on-defect
+
+      - name: Upload AXON_Appium_Test_Report.xlsx (Preserved on Failure)
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: AXON_Appium_Test_Report
+          path: |
+            qa_reports/AXON_Appium_Test_Report.xlsx
+            qa_reports/summary_appium.json
+          retention-days: 30
+          if-no-files-found: error
+
+  # =========================================================================
+  # 4. SELENIUM WEB TESTING (300 CASES)
+  # =========================================================================
+  selenium-web-testing:
+    name: Selenium Web Testing (300 Cases)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: 'npm'
+          cache-dependency-path: 'frontend/package-lock.json'
+
+      - name: Setup Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+          cache-dependency-path: 'backend/requirements.txt'
+
+      - name: Setup Headless Google Chrome
+        uses: browser-actions/setup-chrome@v1
+        with:
+          chrome-version: stable
+
+      - name: Install Backend, Frontend & Selenium Dependencies
+        run: |
+          sudo apt-get update && sudo apt-get install -y tesseract-ocr || true
+          python -m pip install --upgrade pip
+          pip install -r backend/requirements.txt
+          pip install openpyxl selenium webdriver-manager requests pydicom pylibjpeg reportlab Pillow
+          cd frontend && npm ci
+          GITHUB_ACTIONS="" NEXT_PUBLIC_API_URL="http://127.0.0.1:8000" npm run build
+
+      - name: Start Isolated Backend & Frontend + Run 300 Selenium Web Cases
+        run: |
+          cp backend/medical_analyzer.db /tmp/axon_ci_backup.db || true
+          (cd backend && python -m uvicorn main:app --host 127.0.0.1 --port 8000) &
+          BE_PID=$!
+          (cd frontend && npx next start -p 3000 -H 127.0.0.1) &
+          FE_PID=$!
+
+          for i in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:8000/api/system/ocr-status >/dev/null && curl -sf http://127.0.0.1:3000/ >/dev/null; then
+              break
+            fi
+            sleep 1
+          done
+
+          EXIT_CODE=0
+          python qa_suites/run_all.py --suite selenium --frontend-url http://127.0.0.1:3000 --backend-url http://127.0.0.1:8000 --output-dir qa_reports --fail-on-defect || EXIT_CODE=$?
+
+          kill $FE_PID $BE_PID || true
+          if [ -f /tmp/axon_ci_backup.db ]; then mv /tmp/axon_ci_backup.db backend/medical_analyzer.db; fi
+          exit $EXIT_CODE
+
+      - name: Upload AXON_Selenium_Test_Report.xlsx (Preserved on Failure)
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: AXON_Selenium_Test_Report
+          path: |
+            qa_reports/AXON_Selenium_Test_Report.xlsx
+            qa_reports/summary_selenium.json
+          retention-days: 30
+          if-no-files-found: error
+
+  # =========================================================================
+  # CONSOLIDATED QA STEP SUMMARY (NO HARDCODED COUNTS)
+  # =========================================================================
+  qa-summary:
+    name: Consolidated 1,200-Case QA Summary
+    needs:
+      - vulnerability-testing
+      - load-testing
+      - appium-mobile-testing
+      - selenium-web-testing
+    runs-on: ubuntu-latest
+    if: always()
+
+    steps:
+      - name: Download All 4 Excel Report Artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: downloaded_reports
+
+      - name: Publish Real Execution Summary
+        run: |
+          python - << 'EOF'
+          import json, glob, os
+          rows = []
+          for p in sorted(glob.glob("downloaded_reports/**/summary_*.json", recursive=True)):
+              rows.extend(json.load(open(p, encoding="utf-8")))
+          lines = [
+              "# AXON 4-Pillar QA Execution Summary (1,200 Total Cases)",
+              "",
+              "| Suite | Total | Executed | Passed | Failed | Blocked | Pending | Pass Rate (Executed) | Report File |",
+              "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |",
+          ]
+          tot = {"total": 0, "executed": 0, "passed": 0, "failed": 0, "blocked": 0, "pending": 0}
+          for r in rows:
+              for k in tot: tot[k] += r[k]
+              lines.append(
+                  f"| {r['suite']} | {r['total']} | {r['executed']} | {r['passed']} | {r['failed']} | {r['blocked']} | {r['pending']} | {r['pass_rate_executed']}% | `{os.path.basename(r['output_path'])}` |"
+              )
+          lines.append(
+              f"| **TOTAL** | **{tot['total']}** | **{tot['executed']}** | **{tot['passed']}** | **{tot['failed']}** | **{tot['blocked']}** | **{tot['pending']}** | — | 4 Independent Workbooks |"
+          )
+          summary_md = "\n".join(lines)
+          print(summary_md)
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
+              f.write(summary_md + "\n")
+          EOF

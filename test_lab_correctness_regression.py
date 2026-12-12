@@ -474,51 +474,391 @@ class AXONLabCorrectnessTestSuite(unittest.TestCase):
     def test_16_actual_endpoint_unreadable_file_structured_failure(self):
         """Test 16: Integration test sending unreadable/unparseable files to actual FastAPI analysis endpoint."""
         from fastapi.testclient import TestClient
+        from sqlalchemy import create_engine
+        from sqlalchemy.orm import sessionmaker
+        from sqlalchemy.pool import StaticPool
+        from database import Base, get_db
+        from auth_router import create_access_token
+        import models
         from main import app
 
-        client = TestClient(app)
-
-        # 1. Send completely unreadable binary garbage
-        garbage_data = io.BytesIO(b"\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e")
-        res1 = client.post(
-            "/api/analyze-report",
-            files={"file": ("corrupt_report.pdf", garbage_data, "application/pdf")},
-            data={"language": "English", "mode": "local"}
+        engine = create_engine(
+            "sqlite:///:memory:",
+            connect_args={"check_same_thread": False},
+            poolclass=StaticPool,
         )
-        self.assertEqual(res1.status_code, 422)
-        body1 = res1.json()
-        self.assertIn("detail", body1)
-        self.assertNotIn("metrics", body1)
-        self.assertNotIn("disease_risks", body1)
-        self.assertNotIn("critical_alerts", body1)
+        Base.metadata.create_all(bind=engine)
+        TestingSession = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+        db = TestingSession()
+        user = models.User(email="regression_t16@test.local", hashed_password="x", age=30, biological_sex="Male")
+        db.add(user)
+        db.commit()
+        db.refresh(user)
+        token = create_access_token({"user_id": user.id})
+        db.close()
 
-        # 2. Send blank image
-        img = Image.new("RGB", (80, 80), color="white")
-        img_buf = io.BytesIO()
-        img.save(img_buf, format="PNG")
-        img_buf.seek(0)
+        def override_get_db():
+            s = TestingSession()
+            try:
+                yield s
+            finally:
+                s.close()
 
-        res2 = client.post(
-            "/api/analyze-report",
-            files={"file": ("blank_scan.png", img_buf, "image/png")},
-            data={"language": "English", "mode": "local"}
+        prev_override = app.dependency_overrides.get(get_db)
+        app.dependency_overrides[get_db] = override_get_db
+        try:
+            client = TestClient(app)
+            auth_headers = {"Authorization": f"Bearer {token}"}
+
+            # 1. Send completely unreadable binary garbage
+            garbage_data = io.BytesIO(b"\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e")
+            res1 = client.post(
+                "/api/analyze-report",
+                headers=auth_headers,
+                files={"file": ("corrupt_report.pdf", garbage_data, "application/pdf")},
+                data={"language": "English", "mode": "local"}
+            )
+            self.assertEqual(res1.status_code, 422)
+            body1 = res1.json()
+            self.assertIn("detail", body1)
+            self.assertNotIn("metrics", body1)
+            self.assertNotIn("disease_risks", body1)
+            self.assertNotIn("critical_alerts", body1)
+
+            # 2. Send blank image
+            img = Image.new("RGB", (80, 80), color="white")
+            img_buf = io.BytesIO()
+            img.save(img_buf, format="PNG")
+            img_buf.seek(0)
+
+            res2 = client.post(
+                "/api/analyze-report",
+                headers=auth_headers,
+                files={"file": ("blank_scan.png", img_buf, "image/png")},
+                data={"language": "English", "mode": "local"}
+            )
+            self.assertEqual(res2.status_code, 422)
+            body2 = res2.json()
+            self.assertIn("detail", body2)
+            self.assertNotIn("metrics", body2)
+
+            # 3. Send non-medical text file (e.g. random shopping list)
+            non_medical_txt = io.BytesIO(b"Grocery Shopping List:\n1. Organic apples: 4\n2. Whole milk: 2 gallons\n3. Sourdough bread: 1 loaf")
+            res3 = client.post(
+                "/api/analyze-report",
+                headers=auth_headers,
+                files={"file": ("grocery_list.txt", non_medical_txt, "text/plain")},
+                data={"language": "English", "mode": "local"}
+            )
+            self.assertEqual(res3.status_code, 422)
+            body3 = res3.json()
+            self.assertIn("detail", body3)
+            self.assertNotIn("metrics", body3)
+        finally:
+            if prev_override is not None:
+                app.dependency_overrides[get_db] = prev_override
+            else:
+                app.dependency_overrides.pop(get_db, None)
+
+    def test_17_multi_test_single_line_reference_interval_isolation(self):
+        """Test 17: Multi-test single-line reference intervals are isolated per biomarker without cross-contamination."""
+        sample_line = "Hemoglobin: 13.5 g/dL (12-16)  WBC: 7.2 10^3/uL (4-11)  Platelets: 220 10^3/uL (150-450)"
+        parsed = parse_medical_report_text(sample_line)
+        self.assertEqual(parsed["Hemoglobin"]["reference_interval"], "12-16")
+        self.assertEqual(parsed["WBC"]["reference_interval"], "4-11")
+        self.assertEqual(parsed["Platelets"]["reference_interval"], "150-450")
+
+        evaluated = evaluate_reference_ranges(parsed, self.db)
+        e_map = {m["biomarker_name"]: m for m in evaluated}
+        self.assertEqual(e_map["Hemoglobin"]["status"], "Normal")
+        self.assertEqual(e_map["WBC"]["status"], "Normal")
+        self.assertEqual(e_map["Platelets"]["status"], "Normal")
+
+    def test_18_negative_numerical_value_extraction(self):
+        """Test 18: Extraction of negative numerical values and intervals (e.g. Base Excess)."""
+        sample_text = (
+            "Base Excess: -2.5 mEq/L (-3.0 to +3.0)\n"
+            "Custom Offset: −1.5 units (-2.0 - +2.0)\n"
         )
-        self.assertEqual(res2.status_code, 422)
-        body2 = res2.json()
-        self.assertIn("detail", body2)
-        self.assertNotIn("metrics", body2)
+        parsed = parse_medical_report_text(sample_text)
+        self.assertIn("Base Excess", parsed)
+        self.assertEqual(parsed["Base Excess"]["value"], -2.5)
 
-        # 3. Send non-medical text file (e.g. random shopping list)
-        non_medical_txt = io.BytesIO(b"Grocery Shopping List:\n1. Organic apples: 4\n2. Whole milk: 2 gallons\n3. Sourdough bread: 1 loaf")
-        res3 = client.post(
-            "/api/analyze-report",
-            files={"file": ("grocery_list.txt", non_medical_txt, "text/plain")},
-            data={"language": "English", "mode": "local"}
+        evaluated = evaluate_reference_ranges(parsed, self.db)
+        e_map = {m["biomarker_name"]: m for m in evaluated}
+        self.assertEqual(e_map["Base Excess"]["status"], "Normal")
+
+    def test_19_degenerate_reference_interval_rejection(self):
+        """Test 19: Zero-width (0-0) or inverted reference intervals are flagged for review and not classified as High."""
+        biomarkers = {
+            "Hemoglobin": {"value": 14.0, "source_value": 14.0, "unit": "g/dL", "source_unit": "g/dL", "reference_interval": "0 - 0"}
+        }
+        evaluated = evaluate_reference_ranges(biomarkers, self.db)
+        self.assertTrue(evaluated[0]["requires_review"])
+        self.assertEqual(evaluated[0]["status"], "Unreviewed (Ambiguous Reference Interval)")
+        self.assertNotIn(evaluated[0]["status"], ["Low", "Normal", "High"])
+
+    def test_20_critical_biomarker_suppression_of_optimal_baseline(self):
+        """Test 20: Critical or abnormal biomarkers strictly suppress any reassuring 'Optimal Biological Baseline' output."""
+        metrics_crit = [
+            {"biomarker_name": "Potassium", "value": 7.2, "unit": "mEq/L", "status": "High", "is_critical": True, "requires_review": False},
+            {"biomarker_name": "Platelets", "value": 12.0, "unit": "10^3/uL", "status": "Low", "is_critical": True, "requires_review": False}
+        ]
+        risks = evaluate_disease_risk_patterns(metrics_crit)
+        self.assertFalse(any("Optimal" in r for r in risks))
+        self.assertTrue(any("Hyperkalemia" in r or "Potassium" in r for r in risks))
+        self.assertTrue(any("Thrombocytopenia" in r or "Platelet" in r for r in risks))
+
+    def test_21_unsupported_unit_preservation(self):
+        """Test 21: Preserves original raw unit string rather than silently dropping it when unrecognized."""
+        sample_text = "TSH: 2.5 meters\n"
+        parsed = parse_medical_report_text(sample_text)
+        self.assertEqual(parsed["TSH"]["source_unit"], "meters")
+        self.assertTrue(parsed["TSH"]["requires_review"])
+
+        evaluated = evaluate_reference_ranges(parsed, self.db)
+        self.assertEqual(evaluated[0]["status"], "Unreviewed (Incompatible Unit)")
+        self.assertTrue(evaluated[0]["requires_review"])
+
+    def test_22_ocr_character_substitution_resilience(self):
+        """Test 22: OCR substitutions (O/0, l/1) are detected and flagged for review rather than blindly accepted."""
+        sample_text = "Platelets: 25O 10^3/uL (150 - 450)\n"
+        parsed = parse_medical_report_text(sample_text)
+        self.assertTrue(parsed["Platelets"]["requires_review"])
+        self.assertTrue(parsed["Platelets"]["confidence"] < 0.80)
+
+        evaluated = evaluate_reference_ranges(parsed, self.db)
+        self.assertTrue(evaluated[0]["requires_review"])
+        self.assertTrue(evaluated[0]["is_low_confidence"])
+
+    def test_23_multiple_critical_biomarkers_in_one_report(self):
+        """Test 23: Multiple panic threshold violations in one report trigger separate emergency alerts."""
+        sample_text = (
+            "Hemoglobin: 5.2 g/dL (12.0 - 16.5)\n"
+            "Platelets: 15.0 10^3/uL (150 - 450)\n"
+            "Fasting Glucose: 360 mg/dL (70 - 99)\n"
         )
-        self.assertEqual(res3.status_code, 422)
-        body3 = res3.json()
-        self.assertIn("detail", body3)
-        self.assertNotIn("metrics", body3)
+        parsed = parse_medical_report_text(sample_text)
+        evaluated = evaluate_reference_ranges(parsed, self.db)
+        checked, alerts = check_emergency_thresholds(evaluated)
+        self.assertEqual(len(alerts), 3)
+        self.assertTrue(all(m["is_critical"] for m in checked))
+        risks = evaluate_disease_risk_patterns(checked)
+        self.assertFalse(any("Optimal" in r for r in risks))
+
+    def test_24_missing_reference_ranges_demographic_context(self):
+        """Test 24: Missing reference ranges use validated demographic context (Female vs Male Hemoglobin)."""
+        bio_f = {"Hemoglobin": {"value": 13.0, "source_value": 13.0, "source_unit": "g/dL", "unit": "g/dL", "reference_interval": None}}
+        bio_m = {"Hemoglobin": {"value": 13.0, "source_value": 13.0, "source_unit": "g/dL", "unit": "g/dL", "reference_interval": None}}
+        eval_f = evaluate_reference_ranges(bio_f, db_session=None, biological_sex="Female")[0]
+        eval_m = evaluate_reference_ranges(bio_m, db_session=None, biological_sex="Male")[0]
+
+        # For female: 13.0 is Normal (12.0 - 15.5)
+        self.assertEqual(eval_f["status"], "Normal")
+        self.assertEqual(eval_f["min_normal"], 12.0)
+        self.assertEqual(eval_f["max_normal"], 15.5)
+
+        # For male: 13.0 is Low (< 13.5)
+        self.assertEqual(eval_m["status"], "Low")
+        self.assertEqual(eval_m["min_normal"], 13.5)
+        self.assertEqual(eval_m["max_normal"], 17.5)
+
+    def test_25_conflicting_units_handling(self):
+        """Test 25: Compatible unit conversion between source mmol/L and interval mg/dL."""
+        bio_conf = {
+            "Fasting Glucose": {"value": 5.5, "source_value": 5.5, "source_unit": "mmol/L", "reference_interval": "70 - 100 mg/dL"}
+        }
+        eval_conf = evaluate_reference_ranges(bio_conf, self.db)[0]
+        self.assertEqual(eval_conf["status"], "Normal")
+        self.assertEqual(eval_conf["unit"], "mg/dL")
+        self.assertFalse(eval_conf["requires_review"])
+
+    def test_26_no_supported_disease_pattern_distinction(self):
+        """Test 26: Clean normal panel does not claim uncalibrated 98.5% confidence."""
+        metrics_norm = [
+            {"biomarker_name": "Hemoglobin", "value": 14.5, "unit": "g/dL", "status": "Normal", "requires_review": False},
+            {"biomarker_name": "Fasting", "value": 85.0, "unit": "mg/dL", "status": "Normal", "requires_review": False}
+        ]
+        risks = evaluate_disease_risk_patterns(metrics_norm)
+        self.assertFalse(any("98.5%" in r for r in risks))
+        self.assertTrue(any("Reference Range Concordance" in r or "No Supported" in r for r in risks))
+
+    def test_27_abnormal_values_with_low_ml_probabilities(self):
+        """Test 27: Abnormal values not covered by ML targets (e.g. Sodium 152) are flagged by rule engine."""
+        metrics_sod = [
+            {"biomarker_name": "Sodium", "value": 152.0, "unit": "mEq/L", "status": "High", "requires_review": False}
+        ]
+        risks = evaluate_disease_risk_patterns(metrics_sod)
+        self.assertFalse(any("Optimal" in r for r in risks))
+        self.assertTrue(any("Hypernatremia" in r or "Sodium" in r for r in risks))
+
+    def test_28_offline_execution_without_internet(self):
+        """Test 28: End-to-end local analysis executes completely without internet or API keys."""
+        report_txt = "Hemoglobin: 14.0 g/dL (12.0 - 16.0)\nPlatelets: 200 10^3/uL (150 - 450)\n"
+        raw_text, ocr_engine, _ = extract_text_locally(report_txt.encode("utf-8"), is_pdf=False, is_image=False)
+        parsed = parse_medical_report_text(raw_text)
+        evaluated = evaluate_reference_ranges(parsed, self.db)
+        checked, alerts = check_emergency_thresholds(evaluated)
+        risks = evaluate_disease_risk_patterns(checked)
+        rules = run_explainable_rule_engine(checked)
+        summary = generate_patient_summary_local(checked, "English")
+        self.assertEqual(len(evaluated), 2)
+        self.assertIn("AXON Patient Health Summary", summary)
+
+    def test_29_pdf_and_image_extraction_behavior(self):
+        """Test 29: Local blank image does not produce fabricated text."""
+        img = Image.new("RGB", (200, 60), color="white")
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        text, engine, is_fallback = extract_text_locally(buf.getvalue(), is_pdf=False, is_image=True)
+        self.assertEqual(text.strip(), "")
+        self.assertFalse(is_fallback)
+
+    def test_30_real_cbc_report_extraction_and_override(self):
+        """Test 30: Real CBC test fixture extracts all 18 parameters with exact values, units, printed ranges, and no false unit warnings."""
+        cbc_fixture = (
+            "COMPLETE BLOOD COUNT (CBC) / HEMATOLOGY REPORT\n"
+            "Investigation    Result    Unit        Biological Reference Interval\n"
+            "Hemoglobin       12        g/dL        11.0\u201316.0 g/dL\n"
+            "RBC              4.5       10^6/uL     4.0\u20135.5 10^6/uL\n"
+            "HCT              37.0      %           36.0\u201346.0 %\n"
+            "MCV              82.0      fL          80.0\u2013100.0 fL\n"
+            "MCH              28.0      pg          27.0\u201332.0 pg\n"
+            "MCHC             33.0      g/dL        31.5\u201334.5 g/dL\n"
+            "RDW-CV           13.5      %           11.5\u201314.5 %\n"
+            "RDW-SD           42.0      fL          39.0\u201346.0 fL\n"
+            "WBC              7.2       10^3/uL     4.0\u201311.0 10^3/uL\n"
+            "NEU%             60.0      %           40.0\u201375.0 %\n"
+            "LYM%             30.0      %           20.0\u201345.0 %\n"
+            "MON%             6.0       %           2.0\u201310.0 %\n"
+            "EOS%             3.0       %           1.0\u20136.0 %\n"
+            "BAS%             1.0       %           0.0\u20132.0 %\n"
+            "LYMA             2.1       10^3/uL     1.0\u20134.0 10^3/uL\n"
+            "GRAN             4.5       10^3/uL     2.0\u20137.5 10^3/uL\n"
+            "PLT              250       10^3/uL     150\u2013450 10^3/uL\n"
+            "ESR              15        mm/hr       0\u201320 mm/hr\n"
+        )
+        parsed = parse_medical_report_text(cbc_fixture)
+
+        # 1. Hemoglobin is extracted as 12, not 1
+        self.assertIn("Hemoglobin", parsed)
+        self.assertEqual(parsed["Hemoglobin"]["value"], 12.0)
+
+        # 2. Hemoglobin unit is g/dL and not marked assumed
+        self.assertEqual(parsed["Hemoglobin"]["unit"], "g/dL")
+
+        # 3. Printed reference range 11.0-16.0 is extracted and normalized
+        self.assertIn("11.0-16.0", parsed["Hemoglobin"]["reference_interval"])
+
+        # 4. Evaluate with reference engine
+        evaluated = evaluate_reference_ranges(parsed, db_session=self.db)
+        eval_dict = {m["biomarker_name"]: m for m in evaluated}
+
+        # Verify Hemoglobin evaluation
+        hb = eval_dict["Hemoglobin"]
+        self.assertEqual(hb["value"], 12.0)
+        self.assertEqual(hb["unit"], "g/dL")
+        self.assertEqual(hb["min_normal"], 11.0)
+        self.assertEqual(hb["max_normal"], 16.0)
+        self.assertEqual(hb["reference_source"], "printed_report")
+        self.assertIsNone(hb.get("assumed_unit"))
+        self.assertEqual(hb["status"], "Normal")
+        self.assertNotIn("Missing Source Unit", hb["status"])
+        self.assertFalse(hb["requires_review"])
+
+        # 5. Database range is used ONLY when report does not provide usable range
+        hb_no_range = {"Hemoglobin": {"value": 12.0, "source_value": 12.0, "source_unit": "g/dL", "unit": "g/dL", "reference_interval": None}}
+        eval_no_range = evaluate_reference_ranges(hb_no_range, db_session=self.db)[0]
+        self.assertEqual(eval_no_range["reference_source"], "AXON Local Database")
+
+        # 6. All 18 readable CBC measurements are extracted
+        expected_analytes = [
+            "Hemoglobin", "RBC", "HCT", "MCV", "MCH", "MCHC",
+            "RDW-CV", "RDW-SD", "WBC", "NEU%", "LYM%", "MON%",
+            "EOS%", "BAS%", "LYMA", "GRAN", "PLT", "ESR"
+        ]
+        self.assertEqual(len(evaluated), 18)
+        for analyte in expected_analytes:
+            self.assertIn(analyte, eval_dict, f"Missing CBC analyte {analyte}")
+            self.assertEqual(eval_dict[analyte]["reference_source"], "printed_report")
+            self.assertEqual(eval_dict[analyte]["status"], "Normal")
+            self.assertFalse(eval_dict[analyte]["requires_review"])
+
+        # 7. Summary generation
+        summary = generate_patient_summary_local(evaluated, "English")
+        self.assertIn("AXON Patient Health Summary", summary)
+        self.assertIn("within their stated reference intervals", summary)
+        self.assertNotIn("Missing Source Unit", summary)
+
+    def test_31_indian_multiline_cbc_values_units_and_diagnosis(self):
+        """Test 31: Multi-line and parenthetical CBC report formats extract values, preserve 5-digit counts, handle lakhs/cu.mm & millions/cumm & OCR ft, isolate Neutrophils from Eosinophils, and generate accurate clinical findings."""
+        from anonymizer import anonymize_text
+
+        multiline_cbc = (
+            "COMPLETE HEMOGRAM REPORT\n"
+            "TEST\nRESULT\nUNIT\nREFERENCE RANGE\n"
+            "Hemoglobin (Hb)\n11.4\ng/dL\n10 \u2013 14\n"
+            "Total RBC Count\n4.8\nmillions/cumm\n4.6 \u2013 6\n"
+            "Hematocrit (PCV)\n42\n%\n40 \u2013 52\n"
+            "Platelets\n4.05\nlakhs/cu.mm\n1.5 \u2013 4\n"
+            "Total WBC Count\n10500\ncells/cu.mm\n4000 \u2013 11000\n"
+            "Neutrophils\n77\n%\n40 \u2013 75\n"
+            "Eosinophils\n3\n%\n2 \u2013 4\n"
+            "MCV\n85\nft\n76 \u2013 96\n"
+        )
+        scrubbed = anonymize_text(multiline_cbc)
+        self.assertNotIn("[REDACTED_ZIP]", scrubbed)
+        self.assertIn("10500", scrubbed)
+        self.assertIn("11000", scrubbed)
+
+        parsed = parse_medical_report_text(scrubbed)
+        for key in ["Hemoglobin", "RBC", "Hematocrit", "Platelets", "WBC", "Neutrophils", "Eosinophils", "MCV"]:
+            self.assertIn(key, parsed, f"Missing {key} in parsed result")
+            self.assertIsNotNone(parsed[key]["value"], f"Value is None for {key}")
+
+        self.assertEqual(parsed["Hemoglobin"]["value"], 11.4)
+        self.assertEqual(parsed["RBC"]["value"], 4.8)
+        self.assertEqual(parsed["Hematocrit"]["value"], 42.0)
+        self.assertEqual(parsed["Platelets"]["value"], 4.05)
+        self.assertEqual(parsed["WBC"]["value"], 10500.0)
+        self.assertEqual(parsed["Neutrophils"]["value"], 77.0)
+        self.assertEqual(parsed["Neutrophils"]["reference_interval"], "40 - 75")
+        self.assertEqual(parsed["Eosinophils"]["reference_interval"], "2 - 4")
+        self.assertEqual(parsed["MCV"]["value"], 85.0)
+
+        evaluated = evaluate_reference_ranges(parsed, self.db)
+        e_map = {m["biomarker_name"]: m for m in evaluated}
+
+        self.assertEqual(e_map["Hemoglobin"]["status"], "Normal")
+        self.assertEqual(e_map["RBC"]["status"], "Normal")
+        self.assertEqual(e_map["Hematocrit"]["status"], "Normal")
+        self.assertEqual(e_map["Platelets"]["status"], "High")
+        self.assertEqual(e_map["Platelets"]["value"], 405.0)
+        self.assertEqual(e_map["Platelets"]["unit"], "10^3/uL")
+        self.assertFalse(e_map["Platelets"]["requires_review"])
+        self.assertEqual(e_map["WBC"]["value"], 10.5)
+        self.assertEqual(e_map["WBC"]["unit"], "10^3/uL")
+        self.assertEqual(e_map["WBC"]["status"], "Normal")
+        self.assertEqual(e_map["Neutrophils"]["status"], "High")
+        self.assertEqual(e_map["Neutrophils"]["min_normal"], 40.0)
+        self.assertEqual(e_map["Neutrophils"]["max_normal"], 75.0)
+        self.assertEqual(e_map["Eosinophils"]["status"], "Normal")
+        self.assertEqual(e_map["MCV"]["status"], "Normal")
+        self.assertEqual(e_map["MCV"]["unit"], "fL")
+
+        risks = evaluate_disease_risk_patterns(evaluated)
+        self.assertFalse(any("Anemia" in r for r in risks))
+        self.assertTrue(any("Thrombocytosis" in r for r in risks))
+        self.assertTrue(any("Neutrophilia" in r for r in risks))
+        self.assertFalse(any("All evaluated biomarkers fall within" in r for r in risks))
+
+        rules = run_explainable_rule_engine(evaluated)
+        self.assertTrue(all(r["rule_id"].startswith("R-CBC") for r in rules))
+
+        summary = generate_patient_summary_local(evaluated, "English")
+        self.assertIn("Platelets", summary)
+        self.assertIn("Neutrophils", summary)
+        self.assertNotIn("Clinical Notice", summary)
 
 
 if __name__ == "__main__":

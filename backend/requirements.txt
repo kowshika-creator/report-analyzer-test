@@ -17,3 +17,8 @@ python-dotenv
 numpy>=1.24.0
 Pillow>=10.0.0
 reportlab>=4.0.0
+pydicom>=3.0.0
+pylibjpeg>=2.1.0
+pylibjpeg-libjpeg>=2.5.0
+pylibjpeg-openjpeg>=2.6.0
+pylibjpeg-rle>=2.2.0

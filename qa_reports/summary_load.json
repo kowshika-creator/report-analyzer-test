@@ -1,0 +1,13 @@
+[
+  {
+    "suite": "AXON Load & Performance Benchmark (300 Cases)",
+    "output_path": "D:\\Medical report analyzer\\qa_reports\\AXON_Load_Test_Report.xlsx",
+    "total": 300,
+    "executed": 275,
+    "passed": 272,
+    "failed": 3,
+    "blocked": 16,
+    "pending": 9,
+    "pass_rate_executed": 98.91
+  }
+]

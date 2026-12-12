@@ -1,0 +1,13 @@
+[
+  {
+    "suite": "AXON Selenium Web E2E Testing (300 Cases)",
+    "output_path": "D:\\Medical report analyzer\\qa_reports\\AXON_Selenium_Test_Report.xlsx",
+    "total": 300,
+    "executed": 285,
+    "passed": 284,
+    "failed": 1,
+    "blocked": 15,
+    "pending": 0,
+    "pass_rate_executed": 99.65
+  }
+]

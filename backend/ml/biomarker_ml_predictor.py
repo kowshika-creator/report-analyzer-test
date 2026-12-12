@@ -98,8 +98,8 @@ def predict_disease_risks_ml(metrics: List[Dict[str, Any]]) -> Tuple[List[str], 
 
         if probs[i] >= 0.45:  # Classification threshold
             risk_str = (
-                f"{human_label} [Trained Local ML Model - {prob_pct}% Confidence Probability]: "
-                f"Trained Random Forest/Neural ML Classifier detected statistical pattern alignment. "
+                f"{human_label} [Trained Local ML Model - {prob_pct}% Statistical Probability]: "
+                f"Trained Neural/Logistic ML Classifier detected statistical pattern alignment. "
                 f"Discuss findings with your healthcare professional."
             )
             risk_strings.append(risk_str)
@@ -111,9 +111,31 @@ def predict_disease_risks_ml(metrics: List[Dict[str, Any]]) -> Tuple[List[str], 
             "is_positive": bool(probs[i] >= 0.45)
         })
 
+    # Safety Gate: Never emit reassuring "Optimal" conclusions if any metric is abnormal,
+    # critical, unreviewed, or unparseable. Only provide a calibrated notice if all
+    # evaluated metrics are verified normal.
     if not risk_strings:
-        risk_strings.append(
-            "Optimal Biological Baseline [Trained Local ML Model - 98.5% Confidence]: All evaluated biomarkers fall within standard reference intervals. Maintain routine annual health monitoring with your physician."
+        has_abnormal_or_unreviewed = any(
+            m.get("is_critical") is True
+            or m.get("status") in ["Low", "High"]
+            or m.get("requires_review") is True
+            or (m.get("status", "") or "").startswith("Unreviewed")
+            or m.get("status") in ["Unparseable / Missing"]
+            or m.get("value") is None
+            for m in metrics
         )
+        has_verified_normal = (
+            len(metrics) > 0
+            and not has_abnormal_or_unreviewed
+            and all(m.get("status") == "Normal" for m in metrics)
+        )
+
+        if has_verified_normal:
+            risk_strings.append(
+                "No Supported ML Risk Pattern Detected: Tested panel biomarkers do not exhibit statistical "
+                "alignment with supported disease classification models. Maintain routine monitoring with your healthcare provider."
+            )
+        # If metrics contain abnormalities or unreviewed items, risk_strings remains empty so that
+        # the explainable rule engine and emergency alerts communicate findings without false reassurance.
 
     return risk_strings, ml_details

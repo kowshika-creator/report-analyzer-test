@@ -68,6 +68,13 @@ class AnalysisResponse(BaseModel):
     explainable_rules: List[ExplainableRuleResult] = []
     is_mock_fallback: Optional[bool] = False
     suggested_page: Optional[str] = None
+    report_id: Optional[str] = None
+    patient_id: Optional[int] = None
+    patient_association_status: Optional[str] = None
+    requires_patient_confirmation: Optional[bool] = False
+    patient_confirmation_reason: Optional[str] = None
+    detected_patient_hints: Optional[dict] = None
+    saved_to_history: Optional[bool] = False
 
 # Longitudinal Trend Analysis Schemas
 class BiomarkerDelta(BaseModel):
@@ -93,7 +100,7 @@ class TrendComparisonResponse(BaseModel):
 # Clinical Imaging & Radiology Scan Report Data Contract
 class FindingItem(BaseModel):
     finding_text: str = Field(description="Exact excerpt from the report.")
-    category: Literal["normal", "incidental", "abnormal", "urgent"] = Field(
+    category: Literal["normal", "incidental", "abnormal", "urgent", "unreviewed"] = Field(
         description="Classification of the finding."
     )
     plain_english_explanation: str = Field(
@@ -125,6 +132,17 @@ class ScanReportAnalysis(BaseModel):
     radiologist_impression_summary: str
     questions_for_doctor: List[str]
     suggested_page: Optional[str] = None
+    input_classification: Optional[str] = None  # "written_radiology_report" | "medical_scan_image" | "unsuitable_or_unreadable"
+    interpretation_status: Optional[str] = None
+    is_diagnostic_interpretation_performed: Optional[bool] = False
+    analysis_scope: Optional[str] = None
+    analysis_mode: Optional[str] = None
+    extracted_report_text: Optional[str] = None
+    image_quality: Optional[dict] = None
+    limitation_reason: Optional[str] = None
+    recommended_next_action: Optional[str] = None
+    preview_image_base64: Optional[str] = None
+    dicom_metadata: Optional[dict] = None
 
 # Chat schemas for follow-up medical queries
 class ChatMessage(BaseModel):
@@ -139,10 +157,15 @@ class ChatRequest(BaseModel):
     language: Optional[str] = "English"
     report_type: Optional[str] = "lab"  # "lab" or "scan"
     scan_context: Optional[ScanReportAnalysis] = None
+    mode: Optional[str] = "local"  # "local" or "cloud"
+    report_id: Optional[str] = None
+    patient_id: Optional[int] = None
 
 class ChatResponse(BaseModel):
     response: str
     disclaimer: str
+    engine_used: Optional[str] = None
+    context_used: Optional[str] = None
 
 class ProfileUpdateSchema(BaseModel):
     full_name: str
@@ -152,4 +175,33 @@ class ProfileUpdateSchema(BaseModel):
     height_cm: float
     chronic_conditions: List[str] = []
     primary_health_goal: str
+
+class PatientProfileCreate(BaseModel):
+    display_name: str
+    relation_type: Optional[str] = "family"
+    biological_sex: Optional[str] = None
+    age: Optional[int] = None
+    medical_record_number: Optional[str] = None
+    is_default: Optional[bool] = False
+
+class PatientProfileResponse(BaseModel):
+    id: int
+    user_id: int
+    display_name: str
+    relation_type: Optional[str] = "family"
+    biological_sex: Optional[str] = None
+    age: Optional[int] = None
+    medical_record_number: Optional[str] = None
+    is_default: bool = False
+    report_count: int = 0
+
+class ReportAssignPatientRequest(BaseModel):
+    patient_id: int
+
+class ConfirmSaveLabReportRequest(BaseModel):
+    analysis: AnalysisResponse
+    patient_id: Optional[int] = None
+    new_patient: Optional[PatientProfileCreate] = None
+    report_date: Optional[str] = None
+
 

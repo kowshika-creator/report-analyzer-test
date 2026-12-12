@@ -379,15 +379,18 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
    Main Viewport & Header Bar
    ======================================================== */
 .main-content {
-  flex-grow: 1;
+  flex: 1 1 0%;
+  min-width: 0;
   height: 100vh;
   overflow-y: auto;
+  overflow-x: hidden;
   padding: 1.5rem 2rem 3rem 2rem;
   background: var(--bg-primary);
   display: flex;
   flex-direction: column;
   gap: 1.5rem;
   position: relative;
+  transition: width var(--transition);
 }
 
 /* Header Top Bar */
@@ -771,7 +774,9 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 .table-biomarker-cell {
   display: flex;
   flex-direction: column;
-  gap: 0.15rem;
+  align-items: flex-start;
+  gap: 0.3rem;
+  line-height: 1.4;
 }
 
 .table-biomarker-title {
@@ -781,10 +786,11 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 }
 
 .table-biomarker-subtitle {
+  display: block;
   font-size: 0.74rem;
   color: var(--text-muted);
+  line-height: 1.3;
 }
-
 .table-val-pill {
   font-weight: 700;
   font-size: 0.98rem;
@@ -851,6 +857,47 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
   font-size: 0.9rem;
   color: var(--text-secondary);
   line-height: 1.6;
+}
+
+.summary-subhead {
+  font-size: 0.95rem;
+  font-weight: 600;
+  color: var(--text-primary);
+  margin-top: 0.6rem;
+  margin-bottom: 0.4rem;
+}
+
+.summary-list {
+  margin: 0.4rem 0 0.6rem 1.25rem;
+  padding: 0;
+  list-style-type: disc;
+}
+
+.summary-list li {
+  font-size: 0.88rem;
+  color: var(--text-secondary);
+  line-height: 1.55;
+  margin-bottom: 0.35rem;
+}
+
+.summary-list li strong {
+  color: var(--text-primary);
+}
+
+.summary-para {
+  font-size: 0.9rem;
+  color: var(--text-secondary);
+  line-height: 1.6;
+  margin-bottom: 0.5rem;
+}
+
+.summary-notice {
+  font-size: 0.84rem;
+  color: var(--text-muted);
+  line-height: 1.5;
+  margin-top: 0.6rem;
+  padding-top: 0.5rem;
+  border-top: 1px dashed var(--card-border);
 }
 
 /* Emergency Panic Alert Banner */
@@ -1491,17 +1538,19 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 /* Mobile & Tablet */
 @media (max-width: 768px) {
   .sidebar {
-    position: absolute;
-    left: 0;
-    top: 0;
-    bottom: 0;
-    width: 256px;
-    box-shadow: var(--shadow-lg);
+    position: relative;
+    width: 210px;
+    padding: 1rem 0.75rem;
+    box-shadow: none;
   }
 
   .app-wrapper.sidebar-closed .sidebar {
-    transform: translateX(-100%);
-    width: 256px;
+    width: 0px;
+    padding: 1rem 0px;
+    border-right-width: 0px;
+    opacity: 0;
+    pointer-events: none;
+    overflow: hidden;
   }
 
   .main-content {
