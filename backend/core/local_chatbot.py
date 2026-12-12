@@ -512,7 +512,7 @@ EMERGENCY_PATTERNS = [
     r"\bchest\s*(pain|tightness|pressure|heaviness)\b",
     r"\b(shortness\s+of\s+breath|trouble\s+breathing|difficulty\s+breathing|can'?t\s+breathe|cannot\s+breathe)\b",
     r"\b(fainting|passed\s+out|loss\s+of\s+consciousness|unresponsive|seizure)\b",
-    r"\b(coughing\s+up\s+blood|vomiting\s+blood|severe\s+bleeding|uncontrolled\s+bleeding|heavy\s+bleeding)\b",
+    r"\b(coughing\s+up\s+blood|vomiting\s+blood|severe\s+(?:active\s+)?bleeding|uncontrolled\s+(?:active\s+)?bleeding|heavy\s+(?:active\s+)?bleeding|active\s+(?:severe\s+)?bleeding)\b",
     r"\b(stroke|slurred\s+speech|face\s+drooping|arm\s+weakness|sudden\s+numbness|one[- ]sided\s+weakness)\b",
     r"\b(anaphylaxis|severe\s+allergic\s+reaction|throat\s+swelling)\b",
     r"\b(suicid(e|al)|self[- ]harm|kill\s+myself|end\s+my\s+life)\b",

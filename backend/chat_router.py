@@ -9,14 +9,12 @@ import json
 import schemas
 import models
 from database import get_db
-from auth_router import require_authenticated_user_id
+from auth_router import require_authenticated_user_id, SECRET_KEY, ALGORITHM
 from core import generate_local_chatbot_response
 from core.local_chatbot import EMERGENCY_PATTERNS, MEDICATION_PATTERNS
 
 router = APIRouter(prefix="/api", tags=["Medical Companion Chatbot"])
 
-SECRET_KEY = "AXON_SECURE_CLINICAL_SESSION_SIGNATURE_KEY"
-ALGORITHM = "HS256"
 _security = HTTPBearer(auto_error=False)
 
 DISCLAIMER_TEXT = (

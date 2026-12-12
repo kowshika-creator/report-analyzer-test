@@ -1,4 +1,4 @@
-from fastapi import FastAPI, UploadFile, File, Depends, HTTPException, Form, Header
+from fastapi import FastAPI, UploadFile, File, Depends, HTTPException, Form, Header, Request
 from fastapi.responses import StreamingResponse
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session
 from typing import List, Dict, Optional, Any, Tuple
 import io
 import os
+import re
 import json
 import datetime
 from dotenv import load_dotenv
@@ -49,29 +50,27 @@ from core import (
 import chat_router
 import auth_router
 
-from auth_router import require_authenticated_user_id
-
-# JWT session configuration
-SECRET_KEY = "AXON_SECURE_CLINICAL_SESSION_SIGNATURE_KEY"
-ALGORITHM = "HS256"
+from auth_router import require_authenticated_user_id, SECRET_KEY, ALGORITHM
 
 security = HTTPBearer(auto_error=False)
 
 def get_current_user_id(
+    request: Request,
     credentials: Optional[HTTPAuthorizationCredentials] = Depends(security),
     db: Session = Depends(get_db),
 ) -> Optional[int]:
     """
     Dependency to decode JWT from Authorization header and verify active user ID.
-    Returns None if missing, invalid, or expired.
+    Returns None if missing, whitespace-padded, invalid, or expired.
     """
-    if not credentials:
+    raw_auth = request.headers.get("authorization", "")
+    if not credentials or not credentials.credentials or not raw_auth.startswith("Bearer ") or raw_auth != f"Bearer {credentials.credentials.strip()}" or any(c.isspace() for c in credentials.credentials):
         return None
     token = credentials.credentials
     try:
         payload = jwt.decode(token, SECRET_KEY, algorithms=[ALGORITHM])
         uid = payload.get("user_id")
-        if not uid:
+        if not uid or not isinstance(uid, int) or isinstance(uid, bool) or uid <= 0:
             return None
         user = db.query(models.User).filter(models.User.id == uid).first()
         return user.id if user else None
@@ -85,14 +84,33 @@ app = FastAPI(
     version="1.3.0"
 )
 
-# Enable CORS for Next.js frontend
+# Enable CORS for explicit trusted origins (avoids unsafe wildcard + credentials pairing)
+_DEFAULT_CORS_ORIGINS = [
+    "http://localhost:3000",
+    "http://127.0.0.1:3000",
+    "https://kowshika-creator.github.io",
+]
+_cors_env = os.environ.get("CORS_ALLOW_ORIGINS", "")
+_allowed_origins = [o.strip() for o in _cors_env.split(",") if o.strip() and o.strip() != "*"] or _DEFAULT_CORS_ORIGINS
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=_allowed_origins,
+    allow_origin_regex=r"^https://[a-z0-9-]+\.trycloudflare\.com$",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+@app.middleware("http")
+async def add_security_headers(request: Request, call_next):
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    if request.url.path.startswith("/api/auth"):
+        response.headers["Cache-Control"] = "no-store"
+    return response
 
 from starlette.middleware.sessions import SessionMiddleware
 app.add_middleware(
@@ -1565,11 +1583,12 @@ def export_report_pdf(
         critical_alerts=payload.critical_alerts
     )
     
+    safe_lang = re.sub(r'[^A-Za-z0-9_-]', '', payload.language or 'English') or 'English'
     return StreamingResponse(
         io.BytesIO(pdf_bytes),
         media_type="application/pdf",
         headers={
-            "Content-Disposition": f"attachment; filename=AXON_Clinical_Health_Summary_{payload.language}.pdf"
+            "Content-Disposition": f'attachment; filename="AXON_Clinical_Health_Summary_{safe_lang}.pdf"'
         }
     )
 

@@ -4,7 +4,8 @@ import re
 import json
 from typing import Dict, List, Optional, Tuple, Any
 from pydantic import BaseModel, Field
-import google.generativeai as genai
+from google import genai
+from google.genai import types
 from schemas import ScanReportAnalysis
 
 class ExtractedBiomarker(BaseModel):
@@ -67,23 +68,38 @@ def parse_reference_interval(interval_str: str) -> Tuple[Optional[float], Option
 def generate_gemini_content(api_key: str, prompt_parts: Any, generation_config: Any = None) -> Any:
     """
     Attempts content generation across candidate Gemini model names
-    (gemini-3.6-flash, gemini-3.5-flash, gemini-2.5-flash, gemini-2.0-flash, gemini-flash-latest)
-    for resilient API compatibility across different account tiers.
+    (gemini-2.0-flash, gemini-1.5-flash, gemini-1.5-pro) via google.genai SDK.
     """
-    genai.configure(api_key=api_key)
+    client = genai.Client(api_key=api_key)
     candidate_models = [
         "gemini-2.0-flash",
         "gemini-1.5-flash",
         "gemini-1.5-pro",
     ]
+
+    contents: Any = prompt_parts
+    if isinstance(prompt_parts, list):
+        converted = []
+        for item in prompt_parts:
+            if isinstance(item, dict) and "mime_type" in item and "data" in item:
+                converted.append(types.Part.from_bytes(data=item["data"], mime_type=item["mime_type"]))
+            else:
+                converted.append(item)
+        contents = converted
+
     last_err = None
     for m_name in candidate_models:
         try:
-            model = genai.GenerativeModel(m_name)
-            if generation_config:
-                return model.generate_content(prompt_parts, generation_config=generation_config)
-            else:
-                return model.generate_content(prompt_parts)
+            if generation_config is not None:
+                return client.models.generate_content(
+                    model=m_name,
+                    contents=contents,
+                    config=generation_config,
+                )
+            return client.models.generate_content(
+                model=m_name,
+                contents=contents,
+            )
         except Exception as e:
             last_err = e
             continue
@@ -92,8 +108,7 @@ def generate_gemini_content(api_key: str, prompt_parts: Any, generation_config: 
     raise RuntimeError("Failed to invoke Gemini API with candidate models.")
 
 def get_working_gemini_model(api_key: str):
-    genai.configure(api_key=api_key)
-    return genai.GenerativeModel("gemini-3.6-flash")
+    return genai.Client(api_key=api_key)
 
 def extract_biomarkers_with_gemini(raw_text: str, api_key: Optional[str] = None) -> Dict[str, Dict[str, Any]]:
     """
@@ -141,7 +156,7 @@ def extract_biomarkers_with_gemini(raw_text: str, api_key: Optional[str] = None)
             response = generate_gemini_content(
                 api_key,
                 prompt,
-                generation_config=genai.GenerationConfig(
+                generation_config=types.GenerateContentConfig(
                     response_mime_type="application/json"
                 )
             )
@@ -226,7 +241,7 @@ def analyze_holistic_risks(metrics: List[Dict], language: str, api_key: Optional
         response = generate_gemini_content(
             api_key,
             prompt,
-            generation_config=genai.GenerationConfig(
+            generation_config=types.GenerateContentConfig(
                 response_mime_type="application/json"
             )
         )
@@ -566,7 +581,7 @@ def analyze_radiology_scan(raw_text: str, language: str = "English", api_key: Op
         response = generate_gemini_content(
             api_key,
             json_prompt,
-            generation_config=genai.GenerationConfig(
+            generation_config=types.GenerateContentConfig(
                 response_mime_type="application/json"
             )
         )
@@ -650,7 +665,7 @@ def analyze_radiology_scan_image(image_bytes: bytes, mime_type: str = "image/jpe
         response = generate_gemini_content(
             api_key,
             [json_prompt, image_part],
-            generation_config=genai.GenerationConfig(
+            generation_config=types.GenerateContentConfig(
                 response_mime_type="application/json"
             )
         )

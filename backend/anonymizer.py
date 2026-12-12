@@ -31,9 +31,9 @@ def anonymize_text(text: str) -> str:
         "disease risks", "analysis"
     ]
     
-    # 3. Redact Patient / Insurance / Policy / Doctor IDs / UHID / MRN
-    # Matches "Patient ID: 12345", "Insurance No: ABC-123", "UHID - 9812", etc.
-    id_pattern = r'(?i)\b(insurance(?:[\s_-]?(?:id|no|num|number))|patient(?:[\s_-]?(?:id|no|num|number|ref))|policy(?:[\s_-]?(?:id|no|num|number))|mrn|ssn|ref(?:erence)?(?:[\s_-]?(?:id|no|num|number))?|uhid|hosp(?:ital)?(?:[\s_-]?id)?)\s*[:\-\s=]\s*([a-zA-Z0-9\-/]+)'
+    # 3. Redact Patient / Insurance / Policy / Doctor IDs / UHID / MRN / DOB / National IDs
+    # Matches "Patient ID: 12345", "Insurance No: ABC-123", "UHID - 9812", "ID: 4455 6677 8899", etc.
+    id_pattern = r'(?i)\b(insurance(?:[\s_-]?(?:id|no|num|number))|patient(?:[\s_-]?(?:id|no|num|number|ref))|policy(?:[\s_-]?(?:id|no|num|number))|mrn|ssn|aadhaar|uidai|national(?:[\s_-]?id)|ref(?:erence)?(?:[\s_-]?(?:id|no|num|number))?|uhid|hosp(?:ital)?(?:[\s_-]?id)?|id)\s*[:\-\s=]\s*([a-zA-Z0-9\-/]+(?:\s+\d{4})+|[a-zA-Z0-9\-/]+)'
     def replace_id(match):
         label = match.group(1)
         # Avoid redacting biomarker headings or lines
@@ -41,6 +41,13 @@ def anonymize_text(text: str) -> str:
             return match.group(0)
         return f"{label}: [REDACTED_ID]"
     anonymized = re.sub(id_pattern, replace_id, anonymized)
+
+    # Redact 12-digit grouped national IDs (e.g., Aadhaar 4455 6677 8899)
+    anonymized = re.sub(r'\b\d{4}[-\s]\d{4}[-\s]\d{4}\b', '[REDACTED_ID]', anonymized)
+
+    # Redact Date of Birth / DOB values
+    dob_pattern = r'(?i)\b(dob|date\s+of\s+birth|birth\s*date)\s*[:\-\s=]+\s*([0-9A-Za-z/\-\.,\s]{4,24})(?=\n|$)'
+    anonymized = re.sub(dob_pattern, r'\1: [REDACTED_DOB]', anonymized)
     
     # 4. Redact Patient Names
     # Matches "Patient Name: John Doe", "Name: Jane Smith"
@@ -66,9 +73,11 @@ def anonymize_text(text: str) -> str:
         return f"{label}: [REDACTED_PHYSICIAN]"
     anonymized = re.sub(doc_pattern, replace_doc, anonymized)
     
-    # 6. Redact Street Addresses
-    # Matches common formats like: 123 Main St, 456 Oak Avenue, 789 Pine Road, etc.
-    address_pattern = r'(?i)\b\d+(?:\s+[a-zA-Z0-9\.\-]+){1,5}\s+(?:street|st|avenue|ave|road|rd|blvd|lane|ln|drive|dr|court|ct|plaza|plz|highway|hwy|square|sq|way)\b'
+    # 6. Redact Street Addresses & explicit Address lines
+    # Matches "Address: 742 Evergreen Terrace", "123 Main St", "456 Oak Avenue", etc.
+    address_label_pattern = r'(?i)\b(address|residence|home\s*address|street\s*address)\s*[:\-\s=]+([^\n]+)'
+    anonymized = re.sub(address_label_pattern, r'\1: [REDACTED_ADDRESS]', anonymized)
+    address_pattern = r'(?i)\b\d+(?:\s+[a-zA-Z0-9\.\-]+){1,5}\s+(?:street|st|avenue|ave|road|rd|blvd|lane|ln|drive|dr|court|ct|plaza|plz|highway|hwy|square|sq|way|terrace|ter|place|pl|circle|cir|parkway|pkwy|trail|trl)\b'
     anonymized = re.sub(address_pattern, '[REDACTED_ADDRESS]', anonymized)
     
     # 7. Redact ZIP / Postal Codes only when preceded by explicit ZIP/postal/address context

@@ -1,4 +1,5 @@
 import os
+import re
 import secrets
 from typing import Optional
 from fastapi import APIRouter, Depends, HTTPException, status, Request
@@ -8,7 +9,7 @@ from sqlalchemy.orm import Session
 from pydantic import BaseModel
 from jose import jwt, JWTError
 import bcrypt
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from authlib.integrations.starlette_client import OAuth
 import httpx
 
@@ -20,22 +21,25 @@ router = APIRouter(
     tags=["auth"]
 )
 
-# Cryptographic Context Configurations
-SECRET_KEY = "AXON_SECURE_CLINICAL_SESSION_SIGNATURE_KEY"
+# Cryptographic Context Configurations (loaded from env or ephemeral process key, never hardcoded)
+SECRET_KEY = os.environ.get("AXON_JWT_SECRET") or os.environ.setdefault("AXON_JWT_SECRET", secrets.token_urlsafe(48))
 ALGORITHM = "HS256"
 ACCESS_TOKEN_EXPIRE_HOURS = 24
 _bearer_scheme = HTTPBearer(auto_error=False)
+_STRICT_EMAIL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9._%+-]{0,62}[a-z0-9])?@[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*\.[a-z]{2,24}$")
 
 
 def require_authenticated_user_id(
+    request: Request,
     credentials: Optional[HTTPAuthorizationCredentials] = Depends(_bearer_scheme),
     db: Session = Depends(get_db),
 ) -> int:
     """
-    Strictly validate Bearer JWT signature, expiration, and active SQLite user record.
-    Raises HTTP 401 on missing, malformed, expired, or unknown-user tokens.
+    Strictly validate Bearer JWT signature, expiration, formatting, and active SQLite user record.
+    Raises HTTP 401 on missing, malformed, whitespace-padded, expired, or unknown-user tokens.
     """
-    if not credentials or not credentials.credentials:
+    raw_auth = request.headers.get("authorization", "")
+    if not credentials or not credentials.credentials or not raw_auth.startswith("Bearer ") or raw_auth != f"Bearer {credentials.credentials.strip()}" or any(c.isspace() for c in credentials.credentials):
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Authentication credentials required.",
@@ -44,7 +48,7 @@ def require_authenticated_user_id(
     try:
         payload = jwt.decode(credentials.credentials, SECRET_KEY, algorithms=[ALGORITHM])
         uid = payload.get("user_id")
-        if not uid:
+        if not uid or not isinstance(uid, int) or isinstance(uid, bool) or uid <= 0:
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Invalid authentication token payload.",
@@ -81,7 +85,7 @@ def get_password_hash(password: str) -> str:
 
 def create_access_token(data: dict):
     to_encode = data.copy()
-    expire = datetime.utcnow() + timedelta(hours=ACCESS_TOKEN_EXPIRE_HOURS)
+    expire = datetime.now(timezone.utc) + timedelta(hours=ACCESS_TOKEN_EXPIRE_HOURS)
     to_encode.update({"exp": expire})
     encoded_jwt = jwt.encode(to_encode, SECRET_KEY, algorithm=ALGORITHM)
     return encoded_jwt
@@ -92,9 +96,15 @@ def register_user(credentials: UserAuthSchema, db: Session = Depends(get_db)):
     POST /api/auth/register
     Creates a new user record in SQLite after hashing credentials securely.
     """
-    # 1. Clean email formatting & basic input checks
-    email_clean = (credentials.email or "").strip().lower()
-    if "@" not in email_clean or "." not in email_clean.split("@")[-1]:
+    # 1. Reject control chars / oversized payloads and strictly validate RFC-like email formatting
+    raw_email = credentials.email or ""
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_email):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Please enter a valid email address."
+        )
+    email_clean = raw_email.strip().lower()
+    if len(email_clean) > 254 or ".." in email_clean or not _STRICT_EMAIL_RE.match(email_clean):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Please enter a valid email address."
@@ -215,16 +225,17 @@ oauth.register(
 async def google_login(request: Request):
     """
     GET /api/auth/google/login
-    Generates Google OAuth login URL or redirects to mock callback in sandbox environments.
+    Generates Google OAuth login URL; refuses unconfigured mock OAuth flows.
     """
     client_id = os.environ.get("GOOGLE_CLIENT_ID") or ""
     client_secret = os.environ.get("GOOGLE_CLIENT_SECRET") or ""
     is_mock = not client_id or not client_secret or "mock" in client_id.lower() or "mock" in client_secret.lower()
     
     if is_mock:
-        print("Warning: Google OAuth client credentials missing. Executing mock redirect pathway.")
-        callback_url = str(request.url_for("google_callback")) + "?code=mock_oauth_code&state=mock_state"
-        return RedirectResponse(url=callback_url)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Google OAuth is not configured on this server."
+        )
         
     redirect_uri = request.url_for("google_callback")
     return await oauth.google.authorize_redirect(request, redirect_uri)
@@ -233,34 +244,35 @@ async def google_login(request: Request):
 async def google_callback(request: Request, code: Optional[str] = None, db: Session = Depends(get_db)):
     """
     GET /api/auth/google/callback
-    Resolves the social email, provisions user records in SQLite if missing,
+    Resolves the verified Google OAuth email, provisions user records in SQLite if missing,
     generates secure AXON signed JWT, and redirects user back to dashboard.
     """
     client_id = os.environ.get("GOOGLE_CLIENT_ID") or ""
     client_secret = os.environ.get("GOOGLE_CLIENT_SECRET") or ""
     is_mock = not client_id or not client_secret or "mock" in client_id.lower() or "mock" in client_secret.lower()
     
-    email = "google-user@axon.com"
-    
     if is_mock:
-        print("Warning: Handling mock Google OAuth callback.")
-    else:
-        try:
-            token = await oauth.google.authorize_access_token(request)
-            user_info = token.get("userinfo")
-            if not user_info:
-                async with httpx.AsyncClient() as client:
-                    resp = await client.get(
-                        "https://www.googleapis.com/oauth2/v3/userinfo",
-                        headers={"Authorization": f"Bearer {token['access_token']}"}
-                    )
-                    user_info = resp.json()
-            email = user_info.get("email")
-            if not email:
-                raise HTTPException(status_code=400, detail="Verified Google email not found.")
-        except Exception as e:
-            print(f"Error exchanging Google OAuth code: {e}")
-            raise HTTPException(status_code=400, detail=f"Google authentication failed: {str(e)}")
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Google OAuth is disabled without valid server client credentials."
+        )
+
+    try:
+        token = await oauth.google.authorize_access_token(request)
+        user_info = token.get("userinfo")
+        if not user_info:
+            async with httpx.AsyncClient() as client:
+                resp = await client.get(
+                    "https://www.googleapis.com/oauth2/v3/userinfo",
+                    headers={"Authorization": f"Bearer {token['access_token']}"}
+                )
+                user_info = resp.json()
+        email = user_info.get("email")
+        if not email:
+            raise HTTPException(status_code=400, detail="Verified Google email not found.")
+    except Exception as e:
+        print(f"Error exchanging Google OAuth code: {e}")
+        raise HTTPException(status_code=400, detail=f"Google authentication failed: {str(e)}")
             
     email_clean = email.strip().lower()
     

@@ -5,7 +5,7 @@ pydantic
 python-multipart
 pdfplumber
 pypdf
-google-generativeai
+google-genai
 bcrypt
 passlib[bcrypt]
 python-jose[cryptography]

@@ -1,5 +1,9 @@
 .env
-backend/ .env
-frontend/ .env
+**/.env
+.env.*
+backend/.env
+backend/backend/.env
+!frontend/.env.local
 node_modules/
 __pycache__/
+*.pyc
